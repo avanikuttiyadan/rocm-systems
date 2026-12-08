@@ -479,6 +479,9 @@ hsa_status_t BlitSdma<useGCR, scopeFields>::SubmitCommand(const void* cmd, size_
   // Load the profiling state early in case the user disable or enable the
   // profiling in the middle of the call.
   const bool profiling_enabled = agent_->profiling_enabled();
+  // Snapshot once so the whole submission sees one consistent gang-leader
+  // decision (see gang_leader_ in amd_blit_sdma.h).
+  const bool gang_leader = gang_leader_.load(std::memory_order_relaxed);
 
   uint64_t* start_ts_addr = nullptr;
   uint64_t* end_ts_addr = nullptr;
@@ -489,10 +492,10 @@ hsa_status_t BlitSdma<useGCR, scopeFields>::SubmitCommand(const void* cmd, size_
   // destruction.
   uint32_t total_gang_complete_command_size = poll_command_size_ +
          (platform_atomic_support_ ? atomic_command_size_ : fence_command_size_);
-  uint32_t total_gang_command_size = gang_leader_ ?
+  uint32_t total_gang_command_size = gang_leader ?
           static_cast<uint32_t>(gang_signals.size()) * total_gang_complete_command_size : 0;
 
-  if (profiling_enabled && (gang_leader_ || gang_signals.empty())) {
+  if (profiling_enabled && (gang_leader || gang_signals.empty())) {
     out_signal.GetSdmaTsAddresses(start_ts_addr, end_ts_addr);
     total_timestamp_command_size = 2 * timestamp_command_size_;
   }
@@ -569,7 +572,7 @@ hsa_status_t BlitSdma<useGCR, scopeFields>::SubmitCommand(const void* cmd, size_
     }
   }
 
-  if (profiling_enabled && (gang_leader_ || gang_signals.empty())) {
+  if (profiling_enabled && (gang_leader || gang_signals.empty())) {
     BuildGetGlobalTimestampCommand(command_addr, reinterpret_cast<void*>(start_ts_addr));
     command_addr += timestamp_command_size_;
     bytes_written_[wrapped_index] = prior_bytes;
@@ -608,7 +611,7 @@ hsa_status_t BlitSdma<useGCR, scopeFields>::SubmitCommand(const void* cmd, size_
     wrapped_index += gcr_command_size();
   }
 
-  if (profiling_enabled && (gang_leader_ || gang_signals.empty())) {
+  if (profiling_enabled && (gang_leader || gang_signals.empty())) {
     BuildGetGlobalTimestampCommand(command_addr,
                                    reinterpret_cast<void*>(end_ts_addr));
     command_addr += timestamp_command_size_;
@@ -617,7 +620,7 @@ hsa_status_t BlitSdma<useGCR, scopeFields>::SubmitCommand(const void* cmd, size_
   }
 
   // Wait for non-leaders gang items to complete
-  if (gang_leader_) {
+  if (gang_leader) {
     for (int i = 0; i < gang_signals.size(); i++) {
       uint32_t* gang_signal_addr =
           reinterpret_cast<uint32_t*>(gang_signals[i]->ValueLocation());
