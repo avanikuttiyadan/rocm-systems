@@ -1410,10 +1410,7 @@ bool CommandProcessor::has_eligible_cu(const DispatchEntry &entry) const {
 }
 
 bool CommandProcessor::fits_when_idle(const DispatchEntry &entry) const {
-  if (entry.wgp_mode) {
-    // WGP mode uses the pair's combined LDS, not a single CU's allocation.
-    return has_eligible_cu(entry);
-  }
+  assert(!entry.wgp_mode && "WGP admission checks the pair's combined LDS");
   const auto fits = [&](const std::vector<ComputeUnitCore *> &cus) {
     uint64_t workgroups = 0;
     std::map<uint32_t, uint32_t> shared_ids_used;
@@ -4971,11 +4968,24 @@ AqlAdmissionResult CommandProcessor::admit_kernel_dispatch(
                            ? (dp.grid_wgs_z + dp.cluster_size_z - 1) / dp.cluster_size_z
                            : cluster_shape.count_z;
 
+  std::array<uint32_t, MAX_NUM_XCC> participants;
+  uint32_t participant_count = 0;
   const uint64_t aligned_lds = lds_allocation_bytes(arch, dp.group_segment_fixed_size);
   uint64_t lds_capacity = 0;
   if (dp.wgp_mode) {
-    for (const auto *spi : spis_) {
-      lds_capacity = std::max<uint64_t>(lds_capacity, spi->max_wgp_lds_bytes());
+    // The owner may have no usable pair. Use the same eligible pairs for
+    // admission and fan-out, even when no CU mask was requested.
+    const auto count = fanout ? xcd_peers_.size() : 1;
+    for (uint32_t rank = 0; rank < count; ++rank) {
+      const auto *peer = fanout ? xcd_peers_[rank] : this;
+      uint32_t capacity = 0;
+      for (const auto *spi : peer->spis_) {
+        capacity = std::max(capacity, spi->max_wgp_lds_bytes(&dp));
+      }
+      lds_capacity = std::max<uint64_t>(lds_capacity, capacity);
+      if (fanout && capacity && capacity >= aligned_lds) {
+        participants[participant_count++] = rank;
+      }
     }
   } else {
     // The queue owner can have less LDS than another XCD in the grid.
@@ -5003,9 +5013,7 @@ AqlAdmissionResult CommandProcessor::admit_kernel_dispatch(
   // Assign shards only after the register, scratch, LDS and cluster
   // requirements are known. Live occupancy may delay a shard but must
   // never determine which XCDs receive one.
-  std::array<uint32_t, MAX_NUM_XCC> participants;
-  uint32_t participant_count = 0;
-  if (fanout) {
+  if (!dp.wgp_mode && fanout) {
     for (uint32_t rank = 0; rank < xcd_peers_.size(); ++rank) {
       if (xcd_peers_[rank]->fits_when_idle(dp)) {
         participants[participant_count++] = rank;
@@ -5014,7 +5022,8 @@ AqlAdmissionResult CommandProcessor::admit_kernel_dispatch(
     if (!participant_count) {
       return {.status = AqlAdmissionStatus::Malformed};
     }
-  } else if (limits.max_vgprs == 0 || (!limits.fits_all(dp) && !has_eligible_cu(dp))) {
+  } else if (!dp.wgp_mode &&
+             (limits.max_vgprs == 0 || (!limits.fits_all(dp) && !has_eligible_cu(dp)))) {
     return {.status = AqlAdmissionStatus::Malformed};
   }
 
