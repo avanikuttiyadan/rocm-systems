@@ -17,6 +17,7 @@
 #include "platform/command.hpp"
 #include "platform/memory.hpp"
 #include "platform/external_memory.hpp"
+#include "utils/copy_path.hpp"
 namespace hip {
 
 // Guards global hipArray set
@@ -3221,21 +3222,24 @@ struct BatchCopyClassification {
 // planner for SDMA copies, the dispatch descriptors for shader copies). Only copies whose path
 // (shader or SDMA) is known here merge: peer-to-peer and device-to-device ones, not imported
 // (IPC/VMM) or host-direct memory, swap or indirect entries, nor batches with waits or signals. The
-// part, the copy and the result must take the same path. Shader copies merge only from
+// path comes from the rule the blit manager uses, amd::chooseCopyPath, with the device's copy
+// cutoffs. The part, the copy and the result must take the same path. Shader copies merge only from
 // kMinEntriesToMergeShader entries: in a smaller batch the larger copies leave the GPU fewer work
 // groups. ROCr sends copies with the same source and size to several destinations as one broadcast
 // packet, which merged copies lose, so its SDMA batch copy merges only from kMinEntriesToMergeRocr
 // entries; ABCE merges at any size.
 class BatchCopyMerger {
  public:
-  BatchCopyMerger(size_t count, size_t maxSize, const hipExtMemcpyAttributes* attrs,
-                  size_t numAttrs, bool hasWaitSignal)
-      : p2pSdmaThreshold_(size_t{ROC_P2P_SDMA_SIZE} * Ki),
-        blitThreshold_(size_t{GPU_FORCE_BLIT_COPY_SIZE} * Ki),
+  // sdmaCopyThreshold and sdmaP2pThreshold are the device settings of the same names, in bytes.
+  BatchCopyMerger(size_t sdmaCopyThreshold, size_t sdmaP2pThreshold, size_t count, size_t maxSize,
+                  const hipExtMemcpyAttributes* attrs, size_t numAttrs, bool hasWaitSignal)
+      : sdmaCopyThreshold_(sdmaCopyThreshold),
+        sdmaP2pThreshold_(sdmaP2pThreshold),
         shaderBatch_(count >= kMinEntriesToMergeShader),
         sdmaBatch_(DEBUG_CLR_ENABLE_ABCE || count >= kMinEntriesToMergeRocr) {
-    // Skip the per-entry work if no copy can merge.
-    bool anySdma = sdmaBatch_ && maxSize > std::max(p2pSdmaThreshold_, blitThreshold_);
+    // Skip the per-entry work if no copy can merge. Without a preference only peer-to-peer copies
+    // above the P2P cutoff take SDMA.
+    bool anySdma = sdmaBatch_ && maxSize > sdmaP2pThreshold_;
     for (size_t a = 0; a < numAttrs && sdmaBatch_ && !anySdma; ++a) {
       anySdma = (attrs[a].flags & hipMemcpyFlagExtPreferCE) != 0;
     }
@@ -3297,9 +3301,9 @@ class BatchCopyMerger {
   // Imported memory can have another physical owner than its device view, which changes the copy path.
   static bool imported(const amd::Memory& mem) { return mem.ipcShared() || mem.vmmImported(); }
 
-  // Memory the backend accesses directly from the host (such as fine-grained system memory) makes the
-  // copy path depend on size, which the predicate below does not mirror. Cached per memory object; a
-  // memory without a device allocation yet is not merged, and is not allocated here.
+  // Memory the backend accesses directly from the host (such as fine-grained system memory) has its
+  // own path rules, so it is kept out instead of described to the shared rule. Cached per memory
+  // object; a memory without a device allocation yet is not merged, and is not allocated here.
   bool hostDirect(amd::Memory& mem) {
     HostDirect& entry = hostDirect_[(reinterpret_cast<uintptr_t>(&mem) >> 6) % kHostDirectSlots];
     if (entry.mem != &mem) {
@@ -3309,17 +3313,19 @@ class BatchCopyMerger {
     return entry.direct;
   }
 
-  // Mirrors KernelBlitManager::useShaderCopyBufferPath for a non-imported copy between device memory:
-  // a device-to-device copy takes the shader unless SDMA is preferred, a peer-to-peer copy by size.
+  // The path of a non-imported copy between device memory, by the rule the blit manager applies
+  // (amd::chooseCopyPath). Imported and host-direct memory never get here, so those facts are false.
   bool onSdma(bool isP2P, size_t size, const amd::CopyMetadata& metadata) const {
-    switch (metadata.copyEnginePreference_) {
-      case amd::CopyMetadata::CopyEnginePreference::SDMA:
-        return true;
-      case amd::CopyMetadata::CopyEnginePreference::BLIT:
-        return false;
-      default:
-        return isP2P && size > p2pSdmaThreshold_ && size > blitThreshold_;
-    }
+    amd::CopyPathQuery query = {};
+    query.size = size;
+    query.p2pOrIpc = isP2P;
+    query.hostDirect = false;
+    query.preferSdma =
+        metadata.copyEnginePreference_ == amd::CopyMetadata::CopyEnginePreference::SDMA;
+    query.preferBlit =
+        metadata.copyEnginePreference_ == amd::CopyMetadata::CopyEnginePreference::BLIT;
+    query.singleSdmaD2D = false;
+    return !amd::chooseCopyPath(sdmaCopyThreshold_, sdmaP2pThreshold_, query).shader;
   }
 
   // Extends `last` if the copy continues it: same memory objects, attribute record and linear copy
@@ -3359,10 +3365,10 @@ class BatchCopyMerger {
     return false;
   }
 
-  const size_t p2pSdmaThreshold_;  //!< ROC_P2P_SDMA_SIZE in bytes
-  const size_t blitThreshold_;     //!< GPU_FORCE_BLIT_COPY_SIZE in bytes
-  const bool shaderBatch_;         //!< The batch is large enough to merge shader copies
-  const bool sdmaBatch_;           //!< The batch is large enough to merge SDMA copies
+  const size_t sdmaCopyThreshold_;  //!< Settings::sdmaCopyThreshold_, in bytes
+  const size_t sdmaP2pThreshold_;   //!< Settings::sdma_p2p_threshold_, in bytes
+  const bool shaderBatch_;          //!< The batch is large enough to merge shader copies
+  const bool sdmaBatch_;            //!< The batch is large enough to merge SDMA copies
   bool enabled_ = false;
   bool decided_ = false;      //!< `interleaved_` was set, at the first call from kProbes on
   bool reviewed_ = false;     //!< The zero-hit shutoff was checked, at the first call from 3 * kProbes on
@@ -3508,7 +3514,9 @@ static hipError_t ClassifyMemcpyBatch(void** dsts, void** srcs, size_t* sizes, s
   const unsigned int kExtOpFlagMask =
       hipMemcpyFlagExtOpSwap | hipMemcpyFlagExtOpIndirectSrc | hipMemcpyFlagExtOpIndirectDst;
   size_t attrIdx = 0;
-  BatchCopyMerger merger(count, maxSize, attrs, numAttrs, waits != nullptr || signals != nullptr);
+  BatchCopyMerger merger(stream.device().settings().sdmaCopyThreshold_,
+                         stream.device().settings().sdma_p2p_threshold_, count, maxSize, attrs,
+                         numAttrs, waits != nullptr || signals != nullptr);
 
   auto classifyEntries = [&](auto waitSignalTag) -> hipError_t {
     constexpr bool withWaitSignal = decltype(waitSignalTag)::value;
