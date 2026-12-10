@@ -764,6 +764,41 @@ constexpr uint32_t S_ENDPGM = sopp(1, 0);
 
 } // namespace enc
 
+TEST(AqlDispatchTest, Gfx942MayCapTheSgprCountOnlyIfVccStaysInPlace) {
+  constexpr uint64_t kSignal = 0xF0024000;
+  constexpr uint32_t kCode[] = {
+      0xbeea0180, // s_mov_b64 vcc, 0
+      0xbebe0181, // s_mov_b64 s[62:63], 1
+      0xbe82016a, // s_mov_b64 s[2:3], vcc
+      SOPP_S_ENDPGM,
+  };
+  struct Allocation {
+    uint32_t capacity;
+    uint32_t requested;
+    bool rejected;
+  };
+  // 112 and 104 SGPRs place VCC at s[106:107]. Capping 104 to 64 moves it to s[62:63].
+  constexpr Allocation kCases[] = {{112, 104, false}, {104, 112, false}, {64, 104, true}};
+  for (const auto &[capacity, requested, rejected] : kCases) {
+    SCOPED_TRACE(capacity);
+    VmFixture f;
+    ASSERT_NO_FATAL_FAILURE(f.initialize("cdna3", /*num_cus=*/1, /*num_wf_slots=*/1,
+                                         /*lds_size_kb=*/64, capacity));
+    auto *halts = f.capture_halts();
+    const uint64_t kernel = f.write_kernel(0x1000, kCode, sizeof(kCode), requested);
+    init_completion_signal(f.mem(), kSignal);
+    test::AqlQueue queue(f.mem(), f.cp());
+    queue.submit(make_dispatch_packet(kernel, kSignal));
+    f.engine->run();
+    EXPECT_EQ(f.cp()->queue_faulted_for_test(1, 0), rejected);
+    EXPECT_EQ(completion_signal_value(f.mem(), kSignal), rejected ? 1 : 0);
+    ASSERT_EQ(halts->snapshots().size(), rejected ? 0u : 1u);
+    if (!rejected) {
+      EXPECT_EQ(halts->snapshots().front().sgpr(2), 0u);
+    }
+  }
+}
+
 TEST(AqlDispatchTest, Fp16OvflDescriptorControlsFp8ConversionResult) {
   using namespace rocjitsu::amdhsa;
   using namespace enc;
