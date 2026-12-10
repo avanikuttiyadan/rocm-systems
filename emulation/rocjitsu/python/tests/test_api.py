@@ -32,10 +32,10 @@ import rocjitsu
 CONFIG = Path(__file__).resolve().parents[2] / "configs/gfx1201_r9700.json"
 
 
-def simulated_targets(gpu_id=8716):
+def simulated_targets(gpu_id=8716, interposer="librocjitsu.so"):
     descriptor = os.open("/dev/kfd", os.O_RDWR)
     try:
-        assert "librocjitsu.so" in Path("/proc/self/maps").read_text()
+        assert interposer in Path("/proc/self/maps").read_text()
         # Keep the KFD connection alive while querying the daemon's topology.
         return sorted(
             int(line.split()[1])
@@ -565,6 +565,47 @@ assert not rocjitsu.run(lambda: importlib.util.find_spec('parent_only_framework'
             # after the forked child's normal exit callbacks have run.
             self.assertEqual(session.run(simulated_targets), [120001])
 
+    @unittest.skipUnless(
+        os.environ.get("RJ_SHUTDOWN_LAUNCHER"), "requires the test launcher"
+    )
+    def test_idle_session_waits_for_daemon_drain(self):
+        for capture in (False, True):
+            with (
+                self.subTest(capture=capture),
+                tempfile.TemporaryDirectory() as directory,
+                mock.patch(
+                    "rocjitsu._api.launcher",
+                    return_value=os.environ["RJ_SHUTDOWN_LAUNCHER"],
+                ),
+            ):
+                config = json.loads(
+                    CONFIG.with_name("gfx950_mi350x_kmd.json").read_text()
+                )
+                device = config["vm"]["gpu"]["device"]
+                log = Path(directory, "events")
+                config["topology"]["root"]["children"].append(
+                    {
+                        "name": "probe",
+                        "type": "test_shutdown_probe",
+                        "config": [
+                            {"key": "path", "value": str(log)},
+                            {"key": "delay", "value": "true"},
+                        ],
+                    }
+                )
+                result = rocjitsu.run(
+                    simulated_targets,
+                    device["gpu_id"],
+                    "librocjitsu_test_interposer.so",
+                    config=config,
+                    mode="daemon",
+                    cpu_thread_budget=1,
+                    env={"ROCJITSU_RUNTIME_DIR": directory},
+                    capture_output=capture,
+                )
+                self.assertEqual(result, [device["gfx_target_version"]])
+                self.assertEqual(log.read_text().splitlines(), ["drain", "shutdown"])
+
     def test_daemon_and_attach_modes(self):
         with tempfile.TemporaryDirectory() as directory:
             env = {"ROCJITSU_RUNTIME_DIR": directory}
@@ -713,6 +754,11 @@ finally:
         self.assertIn("arch", caught.exception.stderr)
 
     def test_close_cancels_active_call(self):
+        for mode in ("local", "daemon"):
+            with self.subTest(mode=mode):
+                self.check_close_cancels_active_call(mode)
+
+    def check_close_cancels_active_call(self, mode):
         with tempfile.TemporaryDirectory() as directory:
             started = Path(directory, "started")
             errors = []
@@ -721,7 +767,12 @@ finally:
                 started.touch()
                 time.sleep(60)
 
-            with rocjitsu.Session(CONFIG) as session:
+            with rocjitsu.Session(
+                CONFIG,
+                mode=mode,
+                cpu_thread_budget=1,
+                env={"ROCJITSU_RUNTIME_DIR": directory},
+            ) as session:
 
                 def call():
                     try:
