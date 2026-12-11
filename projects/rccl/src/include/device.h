@@ -481,6 +481,11 @@ inline __host__ __device__ int ncclP2pChannelToPart(int nP2pChannels, int base, 
 }
 // Whether `channel` runs part 0 of a P2P work: exactly one of the channels running the work does, so it is the
 // one that counts the work's completion. That channel need not be `base` (see ncclP2pChannelForPart).
+// The channel pool of a P2P work. nP2pChannels is a uint8_t, so a 256-channel pool, the largest with the
+// default MAXCHANNELS, is stored as zero.
+inline __host__ __device__ int ncclP2pWorkPoolChannels(const struct ncclDevWorkP2p* work) {
+  return work->nP2pChannels == 0 ? 256 : work->nP2pChannels;
+}
 inline __host__ __device__ bool ncclP2pChannelRunsFirstPart(int nP2pChannels, int base, int channel, int nParts,
                                                             int nNodes, int shiftSize) {
   return ncclP2pChannelToPart(nP2pChannels, base, channel, nParts, nNodes, shiftSize) == 0;

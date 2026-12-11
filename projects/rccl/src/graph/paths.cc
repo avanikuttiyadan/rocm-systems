@@ -1597,6 +1597,9 @@ ncclResult_t ncclTopoComputeP2pChannels(struct ncclComm* comm) {
   // rcclCommSetP2pShiftSize (rccl_wrap.cc), run after this, falls back to bit reversal
   // when that would be smaller than p2pnChannelsPerPeer.
   comm->p2pnChannelsPerPeer = std::min(comm->p2pnChannelsPerPeer, comm->p2pnChannels);
+  // A P2P work stores its channel counts in uint8_t (ncclDevWorkP2p), where 256 wraps to zero and the
+  // device drops the transfer. Keep the largest power of two that fits.
+  comm->p2pnChannelsPerPeer = std::min(comm->p2pnChannelsPerPeer, 128);
 
   // Same grow reconciliation as ncclTopoPostset, for p2p channels (the grow path
   // skips the tpP2pNChannels clamp, so arch-specific p2p caps can diverge).
