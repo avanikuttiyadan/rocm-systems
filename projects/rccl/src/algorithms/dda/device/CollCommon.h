@@ -149,10 +149,9 @@ static inline __device__ void copyFromSrcToDest(const T* __restrict__ srcbuff, T
 }
 
 // Unified reduce-scatter helper for both the IPC and fabric paths.
-//   - NRANKS_CT > 0  : compile-time clique size; nRanks folds to a constant and
-//                      the peer loop is fully unrolled (the IPC / fabric 4,8
-//                      fast paths).
-//   - NRANKS_CT == 0 : runtime fallback; nRanks comes from nRanksRuntime and the
+//   - NRANKS_CT > 0  : compile-time clique size (the IPC / fabric 4,8 fast
+//                      paths); every peer is loaded before the first add.
+//   - NRANKS_CT == 0 : runtime fallback; the clique size is nRanksRuntime and the
 //                      peer loop is partially unrolled 8-wide, covering any clique up to
 //                      kDdaMaxNranks.
 template <typename T, int NRANKS_CT, bool hasAcc>
@@ -161,8 +160,6 @@ static inline __device__ void reduceScatter(T* const* __restrict__ ipcbuffs, T* 
                                             const size_t idxStart, const size_t idxEnd, const size_t idxStride,
                                             int pattern) {
   static_assert(is_supported_type_v<T>, "dda: unsupported element type");
-  const int nRanks = (NRANKS_CT > 0) ? NRANKS_CT : nRanksRuntime;
-  constexpr int kUnroll = (NRANKS_CT > 0) ? NRANKS_CT : 8;
   for (size_t idx = idxStart; idx < idxEnd; idx += idxStride) {
     // pattern = 2 performs reduce (one-shot)
     // pattern = 1 performs reduce-scatter (two-shot)
@@ -174,14 +171,29 @@ static inline __device__ void reduceScatter(T* const* __restrict__ ipcbuffs, T* 
       sum = reinterpret_cast<const uint4*>(&acc[srcIdx])[0];
     }
 
-    uint4 srcVals[2];
-    *reinterpret_cast<uint4*>(&srcVals[0]) = reinterpret_cast<const uint4*>(&ipcbuffs[0][srcIdx])[0];
-#pragma unroll kUnroll
-    for (int r = 0; r < nRanks - 1; ++r) {
-      *reinterpret_cast<uint4*>(&srcVals[(r + 1) & 1]) = reinterpret_cast<const uint4*>(&ipcbuffs[r + 1][srcIdx])[0];
-      sum = vecElementAdd<T>(sum, srcVals[r & 1]);
+    if constexpr (NRANKS_CT > 0) {
+      // Load every peer before the first add so all NRANKS_CT loads are in flight together; with a
+      // rolling buffer, how many overlap is left to register allocation.
+      uint4 srcVals[NRANKS_CT];
+#pragma unroll
+      for (int r = 0; r < NRANKS_CT; ++r) {
+        srcVals[r] = reinterpret_cast<const uint4*>(&ipcbuffs[r][srcIdx])[0];
+      }
+#pragma unroll
+      for (int r = 0; r < NRANKS_CT; ++r) {
+        sum = vecElementAdd<T>(sum, srcVals[r]);
+      }
+    } else {
+      uint4 srcVals[2];
+      *reinterpret_cast<uint4*>(&srcVals[0]) = reinterpret_cast<const uint4*>(&ipcbuffs[0][srcIdx])[0];
+#pragma unroll 8
+      for (int r = 0; r < nRanksRuntime - 1; ++r) {
+        *reinterpret_cast<uint4*>(&srcVals[(r + 1) & 1]) =
+          reinterpret_cast<const uint4*>(&ipcbuffs[r + 1][srcIdx])[0];
+        sum = vecElementAdd<T>(sum, srcVals[r & 1]);
+      }
+      sum = vecElementAdd<T>(sum, srcVals[(nRanksRuntime - 1) & 1]);
     }
-    sum = vecElementAdd<T>(sum, srcVals[(nRanks - 1) & 1]);
 
     *reinterpret_cast<uint4*>(&destbuff[destIdx]) = *reinterpret_cast<const uint4*>(&sum);
   }
