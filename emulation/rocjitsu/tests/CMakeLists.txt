@@ -7486,9 +7486,15 @@ else()
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    string(
+        CONCAT _rocjitsu_token_filter
+        "KfdIoctlTest.*"
+        ":DaemonApi.DmabufImportRetainsBackingAtDistinctGpuVa"
+        ":DaemonApi.ReadOnlyPrimeImportPreservesPublicModeAtDistinctGpuVa"
+    )
     gtest_discover_tests(
         rocjitsu_tests
-        TEST_FILTER "KfdIoctlTest.*"
+        TEST_FILTER "${_rocjitsu_token_filter}"
         TEST_SUFFIX .token
         TEST_LIST rocjitsu_token_tests
         PROPERTIES ENVIRONMENT "RJ_TEST_FORCE_TOKEN_BACKING=1"
@@ -7496,7 +7502,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     if(RJ_INSTALL_TESTS)
         rj_install_gtest_cases(
             rocjitsu_tests
-            TEST_FILTER "KfdIoctlTest.*"
+            TEST_FILTER "${_rocjitsu_token_filter}"
             TEST_SUFFIX .token
             ENVIRONMENT "RJ_TEST_FORCE_TOKEN_BACKING=1"
         )

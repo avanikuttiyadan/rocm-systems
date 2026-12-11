@@ -4,6 +4,7 @@
 #include "rocjitsu/kmd/linux/kfd_ioctl_utils.h"
 #include "rocjitsu/kmd/linux/kfd_process.h"
 #include "rocjitsu/kmd/linux/linux_kfd.h"
+#include "rocjitsu/kmd/linux/memory_backing.h"
 #include "rocjitsu/kmd/linux/remote_driver.h"
 #include "rocjitsu/kmd/linux/rpc.h"
 #include "rocjitsu/kmd/linux/simulated_kfd.h"
@@ -18,6 +19,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -267,6 +269,35 @@ constexpr std::array<uint8_t, 16> kOwnerSeed{0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6,
 constexpr std::array<uint8_t, 16> kPeerPayload{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
                                                0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xf0, 0x0f};
 
+struct SdmaQueueView {
+  uint32_t *ring_words;
+  uint64_t *queue_pointers;
+  uint64_t *doorbell;
+
+  bool copy(uint64_t source, uint64_t destination, size_t word_offset) const {
+    uint32_t *packet = ring_words + word_offset;
+    packet[0] = 1; // SDMA_OP_COPY, linear form.
+    packet[1] = kPeerPayload.size() - 1;
+    packet[2] = 0;
+    packet[3] = static_cast<uint32_t>(source);
+    packet[4] = static_cast<uint32_t>(source >> 32);
+    packet[5] = static_cast<uint32_t>(destination);
+    packet[6] = static_cast<uint32_t>(destination >> 32);
+    const uint64_t producer = (word_offset + 7) * sizeof(uint32_t);
+    std::atomic_ref<uint64_t>(queue_pointers[1]).store(producer, std::memory_order_release);
+    std::atomic_ref<uint64_t>(*doorbell).store(producer, std::memory_order_release);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (std::atomic_ref<uint64_t>(queue_pointers[0]).load(std::memory_order_acquire) ==
+          producer) {
+        return true;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+  }
+};
+
 int run_peer_owner(const std::filesystem::path &socket, int control) {
   PeerRpcReport report{};
   report.pid = getpid();
@@ -475,36 +506,14 @@ int run_peer_importer(const std::filesystem::path &socket, int control) {
   auto *doorbell = reinterpret_cast<uint64_t *>(static_cast<uint8_t *>(doorbell_page) +
                                                 queue.doorbell_offset % kPeerPageBytes);
 
-  auto submit_copy = [&](uint64_t source, uint64_t destination, size_t word_offset) {
-    uint32_t *packet = ring_words + word_offset;
-    packet[0] = 1; // SDMA_OP_COPY, linear form.
-    packet[1] = kPeerPayload.size() - 1;
-    packet[2] = 0;
-    packet[3] = static_cast<uint32_t>(source);
-    packet[4] = static_cast<uint32_t>(source >> 32);
-    packet[5] = static_cast<uint32_t>(destination);
-    packet[6] = static_cast<uint32_t>(destination >> 32);
-    const uint64_t producer = (word_offset + 7) * sizeof(uint32_t);
-    std::atomic_ref<uint64_t>(queue_pointers[1]).store(producer, std::memory_order_release);
-    std::atomic_ref<uint64_t>(*doorbell).store(producer, std::memory_order_release);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (std::chrono::steady_clock::now() < deadline) {
-      if (std::atomic_ref<uint64_t>(queue_pointers[0]).load(std::memory_order_acquire) ==
-          producer) {
-        return true;
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    return false;
-  };
-
-  if (!submit_copy(imported.va_addr + kPeerPayloadOffset, local.gpu_va + kPeerReturnOffset, 0)) {
+  const SdmaQueueView sdma{ring_words, queue_pointers, doorbell};
+  if (!sdma.copy(imported.va_addr + kPeerPayloadOffset, local.gpu_va + kPeerReturnOffset, 0)) {
     return fail(31, -ETIMEDOUT);
   }
   if (std::memcmp(local.host + kPeerReturnOffset, kOwnerSeed.data(), kOwnerSeed.size()) != 0) {
     return fail(32, -EIO);
   }
-  if (!submit_copy(local.gpu_va, imported.va_addr + kPeerPayloadOffset, 7)) {
+  if (!sdma.copy(local.gpu_va, imported.va_addr + kPeerPayloadOffset, 7)) {
     return fail(33, -ETIMEDOUT);
   }
   if (std::memcmp(imported_bytes + kPeerPayloadOffset, kPeerPayload.data(), kPeerPayload.size()) !=
@@ -704,6 +713,226 @@ TEST(DaemonApi, LegacyOneGpuHandshakeKeepsRenderMinorCompatibility) {
   EXPECT_EQ(client.gpu_info_for_render_minor(128)->drm_render_minor, 129u);
   EXPECT_EQ(client.close(), 0);
   close(kfd_fd);
+}
+
+void check_sdma_write(RemoteDriver &client, const kfd_ioctl_import_dmabuf_args &imported,
+                      uint8_t *owner) {
+  // Keep the ring and pointers independent of the mapping under test.
+  kfd_ioctl_alloc_memory_of_gpu_args buffer{};
+  buffer.size = kPeerPageBytes;
+  buffer.gpu_id = imported.gpu_id;
+  buffer.flags = KFD_IOC_ALLOC_MEM_FLAGS_GTT | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE;
+  ASSERT_EQ(client.ioctl(AMDKFD_IOC_ALLOC_MEMORY_OF_GPU, &buffer), 0);
+  kfd_ioctl_map_memory_to_gpu_args map{};
+  map.handle = buffer.handle;
+  map.device_ids_array_ptr = reinterpret_cast<uint64_t>(&buffer.gpu_id);
+  map.n_devices = 1;
+  ASSERT_EQ(client.ioctl(AMDKFD_IOC_MAP_MEMORY_TO_GPU, &map), 0);
+  ASSERT_EQ(map.n_success, 1u);
+  auto *ring = static_cast<uint8_t *>(
+      client.mmap(nullptr, buffer.size, PROT_READ | PROT_WRITE, MAP_SHARED, buffer.mmap_offset));
+  ASSERT_NE(ring, MAP_FAILED);
+  kfd_ioctl_create_queue_args queue{};
+  queue.gpu_id = buffer.gpu_id;
+  queue.queue_type = KFD_IOC_QUEUE_TYPE_SDMA;
+  queue.ring_base_address = buffer.va_addr;
+  queue.ring_size = buffer.size / 2;
+  queue.read_pointer_address = buffer.va_addr + queue.ring_size;
+  queue.write_pointer_address = queue.read_pointer_address + sizeof(uint64_t);
+  queue.queue_percentage = 100;
+  ASSERT_EQ(client.ioctl(AMDKFD_IOC_CREATE_QUEUE, &queue), 0);
+  const auto offset = queue.doorbell_offset % kPeerPageBytes;
+  auto *page = static_cast<uint8_t *>(client.mmap(nullptr, kPeerPageBytes, PROT_READ | PROT_WRITE,
+                                                  MAP_SHARED, queue.doorbell_offset - offset));
+  ASSERT_NE(page, MAP_FAILED);
+  const SdmaQueueView sdma{reinterpret_cast<uint32_t *>(ring),
+                           reinterpret_cast<uint64_t *>(ring + queue.ring_size),
+                           reinterpret_cast<uint64_t *>(page + offset)};
+  std::memcpy(owner + kPeerPayloadOffset, kPeerPayload.data(), kPeerPayload.size());
+  std::memcpy(owner + kPeerReturnOffset, kOwnerSeed.data(), kOwnerSeed.size());
+  EXPECT_TRUE(
+      sdma.copy(imported.va_addr + kPeerPayloadOffset, imported.va_addr + kPeerReturnOffset, 0));
+  EXPECT_EQ(std::memcmp(owner + kPeerReturnOffset, kPeerPayload.data(), kPeerPayload.size()), 0);
+
+  kfd_ioctl_destroy_queue_args destroy{};
+  destroy.queue_id = queue.queue_id;
+  EXPECT_EQ(client.ioctl(AMDKFD_IOC_DESTROY_QUEUE, &destroy), 0);
+  kfd_ioctl_free_memory_of_gpu_args freed{};
+  freed.handle = buffer.handle;
+  EXPECT_EQ(client.ioctl(AMDKFD_IOC_FREE_MEMORY_OF_GPU, &freed), 0);
+  EXPECT_EQ(munmap(ring, buffer.size), 0);
+  EXPECT_EQ(munmap(page, kPeerPageBytes), 0);
+}
+
+void check_dmabuf_import(int access_mode) {
+  ScopedTempDirectory directory;
+  ASSERT_TRUE(initialize_runtime_directory(directory, "rj-da-"));
+  const auto socket_path = std::filesystem::path(directory.path()) / "daemon.sock";
+  TestDaemon daemon(socket_path);
+  ASSERT_EQ(daemon.start_status(), ROCJITSU_STATUS_SUCCESS);
+  const int connection = connect_to(socket_path);
+  ASSERT_GE(connection, 0);
+  RemoteDriver client(connection);
+  const int kfd_fd = client.open();
+  ASSERT_GE(kfd_fd, 0);
+  const auto *gpu = client.gpu_info_for_render_minor(128);
+  ASSERT_NE(gpu, nullptr);
+
+  kfd_ioctl_alloc_memory_of_gpu_args alloc{};
+  alloc.size = 64 * 1024;
+  alloc.gpu_id = gpu->gpu_id;
+  alloc.flags = KFD_IOC_ALLOC_MEM_FLAGS_VRAM | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE;
+  ASSERT_EQ(client.ioctl(AMDKFD_IOC_ALLOC_MEMORY_OF_GPU, &alloc), 0);
+  kfd_ioctl_export_dmabuf_args exported{};
+  exported.handle = alloc.handle;
+  ASSERT_EQ(client.ioctl(AMDKFD_IOC_EXPORT_DMABUF, &exported), 0);
+  // Retain the original CPU mapping before handing out a public descriptor
+  // with the access mode chosen by PRIME_HANDLE_TO_FD.
+  auto *owner = static_cast<uint8_t *>(map_memory_backing(
+      nullptr, alloc.size, PROT_READ | PROT_WRITE, MAP_SHARED, exported.dmabuf_fd, 0));
+  ASSERT_NE(owner, MAP_FAILED);
+  const int prime = reopen_memory_backing(exported.dmabuf_fd, access_mode | O_CLOEXEC);
+  ASSERT_GE(prime, 0);
+  EXPECT_EQ(close(exported.dmabuf_fd), 0);
+  exported.dmabuf_fd = prime;
+  ASSERT_EQ(fcntl_memory_backing(prime, F_GETFL) & O_ACCMODE, access_mode);
+  const int seals = fcntl_memory_backing(prime, F_GET_SEALS);
+  ASSERT_GE(seals, 0);
+  ASSERT_NE(seals & F_SEAL_SHRINK, 0);
+  struct stat source {};
+  ASSERT_EQ(stat_memory_backing(prime, &source), 0);
+
+  // libhsakmt supplies capacity even when the backing has no graphics metadata.
+  kfd_ioctl_get_dmabuf_info_args info{};
+  info.dmabuf_fd = exported.dmabuf_fd;
+  info.metadata_ptr = 1;
+  info.metadata_size = 64;
+  ASSERT_EQ(client.ioctl(AMDKFD_IOC_GET_DMABUF_INFO, &info), 0);
+  EXPECT_EQ(info.dmabuf_fd, exported.dmabuf_fd);
+  EXPECT_EQ(info.size, alloc.size);
+  EXPECT_EQ(info.flags & (KFD_IOC_ALLOC_MEM_FLAGS_VRAM | KFD_IOC_ALLOC_MEM_FLAGS_GTT),
+            KFD_IOC_ALLOC_MEM_FLAGS_VRAM);
+  EXPECT_EQ(info.metadata_size, 0u);
+  EXPECT_EQ(info.metadata_ptr, 1u);
+
+  kfd_ioctl_import_dmabuf_args imported{};
+  imported.gpu_id = info.gpu_id;
+  imported.va_addr = 0x500000000ULL;
+  const int unsealed = memfd_create("unsealed", MFD_CLOEXEC);
+  ASSERT_GE(unsealed, 0);
+  ASSERT_EQ(ftruncate(unsealed, alloc.size), 0);
+  imported.dmabuf_fd = unsealed;
+  EXPECT_EQ(client.ioctl(AMDKFD_IOC_IMPORT_DMABUF, &imported), -EINVAL);
+  EXPECT_EQ(close(unsealed), 0);
+  imported.dmabuf_fd = exported.dmabuf_fd;
+  auto misaligned = imported;
+  misaligned.va_addr += 1;
+  EXPECT_EQ(client.ioctl(AMDKFD_IOC_IMPORT_DMABUF, &misaligned), -EINVAL);
+  ASSERT_EQ(client.ioctl(AMDKFD_IOC_IMPORT_DMABUF, &imported), 0);
+  EXPECT_EQ(imported.dmabuf_fd, exported.dmabuf_fd);
+  auto duplicate = imported;
+  EXPECT_EQ(client.ioctl(AMDKFD_IOC_IMPORT_DMABUF, &duplicate), -EINVAL);
+  EXPECT_EQ(close(exported.dmabuf_fd), 0);
+  kfd_ioctl_free_memory_of_gpu_args freed{};
+  freed.handle = alloc.handle;
+  ASSERT_EQ(client.ioctl(AMDKFD_IOC_FREE_MEMORY_OF_GPU, &freed), 0);
+
+  kfd_ioctl_map_memory_to_gpu_args map{};
+  map.handle = imported.handle;
+  map.device_ids_array_ptr = reinterpret_cast<uint64_t>(&imported.gpu_id);
+  map.n_devices = 1;
+  ASSERT_EQ(client.ioctl(AMDKFD_IOC_MAP_MEMORY_TO_GPU, &map), 0);
+  EXPECT_EQ(map.n_success, 1u);
+  EXPECT_EQ(client.query_mtype_for_testing(imported.va_addr), static_cast<int>(amdgpu::Mtype::UC));
+  // An inode comparison alone cannot distinguish a private daemon mapping.
+  ASSERT_NO_FATAL_FAILURE(check_sdma_write(client, imported, owner));
+  EXPECT_EQ(munmap(owner, alloc.size), 0);
+
+  // Sharing this import through legacy IPC must not snapshot the live
+  // external backing into a different file or change its UC policy.
+  kfd_ioctl_ipc_export_handle_args ipc{};
+  ipc.handle = imported.handle;
+  ipc.gpu_id = imported.gpu_id;
+  ASSERT_EQ(client.ioctl(AMDKFD_IOC_IPC_EXPORT_HANDLE, &ipc), 0);
+  EXPECT_EQ(client.query_mtype_for_testing(imported.va_addr), static_cast<int>(amdgpu::Mtype::UC));
+  exported.handle = imported.handle;
+  ASSERT_EQ(client.ioctl(AMDKFD_IOC_EXPORT_DMABUF, &exported), 0);
+  struct stat retained {};
+  EXPECT_EQ(fcntl_memory_backing(exported.dmabuf_fd, F_GETFL) & O_ACCMODE, access_mode);
+  ASSERT_EQ(stat_memory_backing(exported.dmabuf_fd, &retained), 0);
+  EXPECT_EQ(retained.st_dev, source.st_dev);
+  EXPECT_EQ(retained.st_ino, source.st_ino);
+  EXPECT_EQ(close(exported.dmabuf_fd), 0);
+  kfd_ioctl_ipc_import_handle_args alias{};
+  std::memcpy(alias.share_handle, ipc.share_handle, sizeof(alias.share_handle));
+  alias.gpu_id = imported.gpu_id;
+  alias.va_addr = 0x600000000ULL;
+  ASSERT_EQ(client.ioctl(AMDKFD_IOC_IPC_IMPORT_HANDLE, &alias), 0);
+  exported.handle = alias.handle;
+  ASSERT_EQ(client.ioctl(AMDKFD_IOC_EXPORT_DMABUF, &exported), 0);
+  EXPECT_EQ(fcntl_memory_backing(exported.dmabuf_fd, F_GETFL) & O_ACCMODE, access_mode);
+  EXPECT_EQ(close(exported.dmabuf_fd), 0);
+  freed.handle = alias.handle;
+  EXPECT_EQ(client.ioctl(AMDKFD_IOC_FREE_MEMORY_OF_GPU, &freed), 0);
+  freed.handle = imported.handle;
+  EXPECT_EQ(client.ioctl(AMDKFD_IOC_FREE_MEMORY_OF_GPU, &freed), 0);
+  EXPECT_EQ(client.close(), 0);
+  close(kfd_fd);
+}
+
+TEST(DaemonApi, DmabufImportRetainsBackingAtDistinctGpuVa) { check_dmabuf_import(O_RDWR); }
+
+TEST(DaemonApi, ReadOnlyPrimeImportPreservesPublicModeAtDistinctGpuVa) {
+  check_dmabuf_import(O_RDONLY);
+}
+
+TEST(DaemonApi, DoesNotReopenUntaggedReadOnlyDmabufForWrite) {
+  ScopedTempDirectory directory;
+  ASSERT_TRUE(initialize_runtime_directory(directory, "rj-da-"));
+  const auto socket_path = std::filesystem::path(directory.path()) / "daemon.sock";
+  TestDaemon daemon(socket_path);
+  ASSERT_EQ(daemon.start_status(), ROCJITSU_STATUS_SUCCESS);
+  const int connection = connect_to(socket_path);
+  ASSERT_GE(connection, 0);
+  RemoteDriver client(connection);
+  const int kfd_fd = client.open();
+  ASSERT_GE(kfd_fd, 0);
+  const auto *gpu = client.gpu_info_for_render_minor(128);
+  ASSERT_NE(gpu, nullptr);
+
+  const int fd = memfd_create("untagged", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+  ASSERT_GE(fd, 0);
+  ASSERT_EQ(ftruncate(fd, KfdProcess::kPageSize), 0);
+  ASSERT_EQ(fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK), 0);
+  const int read_only = reopen_memory_backing(fd, O_RDONLY | O_CLOEXEC);
+  ASSERT_GE(read_only, 0);
+  EXPECT_EQ(close(fd), 0);
+  kfd_ioctl_import_dmabuf_args imported{};
+  imported.gpu_id = gpu->gpu_id;
+  imported.va_addr = 0x500000000ULL;
+  imported.dmabuf_fd = read_only;
+  EXPECT_EQ(client.ioctl(AMDKFD_IOC_IMPORT_DMABUF, &imported), -EACCES);
+  EXPECT_EQ(close(read_only), 0);
+  EXPECT_EQ(client.close(), 0);
+  EXPECT_EQ(close(kfd_fd), 0);
+}
+
+TEST(DaemonApi, RejectsDmabufNumberWithoutTransferredDescriptor) {
+  ScopedTempDirectory directory;
+  ASSERT_TRUE(initialize_runtime_directory(directory, "rj-da-"));
+  const auto socket_path = std::filesystem::path(directory.path()) / "daemon.sock";
+  TestDaemon daemon(socket_path);
+  ASSERT_EQ(daemon.start_status(), ROCJITSU_STATUS_SUCCESS);
+  const int client = connect_to(socket_path);
+  ASSERT_GE(client, 0);
+  ASSERT_EQ(handshake(client).version, kRpcProtocolVersion);
+  kfd_ioctl_get_dmabuf_info_args info{};
+  info.dmabuf_fd = client;
+  ASSERT_TRUE(send_ioctl_request(client, 2, AMDKFD_IOC_GET_DMABUF_INFO, &info, sizeof(info)));
+  RpcHeader response{};
+  EXPECT_FALSE(rpc_recv_exact(client, &response, sizeof(response)));
+  EXPECT_EQ(daemon.status(), RJ_DAEMON_STATUS_RUNNING);
+  close(client);
 }
 
 TEST(DaemonApi, RemoteUserptrUsesCpuAddressIndependentOfGpuVa) {
