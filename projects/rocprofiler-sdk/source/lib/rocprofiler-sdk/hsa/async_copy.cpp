@@ -261,6 +261,10 @@ struct async_copy_data
     uint64_t                 start_ts           = 0;
     context::correlation_id* correlation_id     = nullptr;
     traced_copy_data_vec_t   traced_copies      = {};
+    // Set under get_lock() by the submitter when a batch submission fails for this op before
+    // its completion handler could run. Tells the handler the active-signal count and the
+    // correlation-id ref were already released, so it must not release them a second time.
+    bool accounting_released = false;
 
     auto get_lock() { return std::make_unique<std::unique_lock<std::mutex>>(m_mtx); }
 
@@ -807,14 +811,21 @@ async_copy_handler(hsa_signal_value_t, void* arg)
 
     // Keep the active-signal count nonzero until all handler-owned state, including the pooled
     // signal, has been released. Finalization waits on this count before clearing the signal pool.
-    auto* _corr_id = _data->correlation_id;
-    auto  _dtor    = common::scope_destructor{[&_lk, &_data, &_corr_id]() {
+    // A batch submission that failed partway may already have released this op's share of the
+    // count (see the failure branch in async_batch_copy_impl), in which case _release_counting
+    // is false here and finalize may stop waiting before this handler runs.
+    auto* _corr_id          = _data->correlation_id;
+    bool  _release_counting = !_data->accounting_released;
+    auto  _dtor = common::scope_destructor{[&_lk, &_data, &_corr_id, _release_counting]() {
         _lk.reset();  // reset the unique_ptr so the lock is released
         release_async_copy_signal(_data);
         delete _data;
 
-        if(_corr_id) _corr_id->sub_ref_count();
-        if(get_active_signals()) get_active_signals()->fetch_sub(1);
+        if(_release_counting)
+        {
+            if(_corr_id) _corr_id->sub_ref_count();
+            if(get_active_signals()) get_active_signals()->fetch_sub(1);
+        }
     }};
 
     if(_profile_time.status == HSA_STATUS_SUCCESS)
@@ -830,15 +841,22 @@ async_copy_handler(hsa_signal_value_t, void* arg)
         if(!_data->traced_copies.empty())
         {
             const auto& _copy = _data->traced_copies.front();
-            ROCP_CI_LOG(ERROR) << fmt::format(
+            // Not ROCP_CI_LOG: this is the expected trigger for the host-timestamp fallback
+            // below, and ROCP_CI_LOG(WARNING) still maps to a fatal abort in CI builds, which
+            // would make the fallback itself untestable in CI.
+            ROCP_WARNING << fmt::format(
                 "hsa_amd_profiling_get_async_copy_time for the {} copy operation from agent-{} "
-                "to agent-{} returned status={} :: {}",
+                "to agent-{} returned status={} :: {}; using host submit/complete times",
                 std::string_view{hsa::async_copy::name_by_id(_copy.direction)},
                 CHECK_NOTNULL(agent::get_agent(_copy.src_agent))->node_id,
                 CHECK_NOTNULL(agent::get_agent(_copy.dst_agent))->node_id,
                 static_cast<int>(copy_time_status),
                 hsa::get_hsa_status_string(copy_time_status));
         }
+
+        // No device timestamps: fall back to host submit/completion so EXIT and the record
+        // still fire instead of being dropped.
+        _profile_time = tracing::profiling_time{HSA_STATUS_SUCCESS, _data->start_ts, ts};
     }
 
     if(_profile_time.status == HSA_STATUS_SUCCESS)
@@ -1356,8 +1374,33 @@ async_batch_copy_impl(const hsa_amd_memory_copy_op_t* copy_ops,
 
     if(_status != HSA_STATUS_SUCCESS)
     {
+        // ROCr does not report how many ops it actually queued, so a never-queued op's own
+        // signal (still reading its initial value) must have its accounting released here or
+        // finalize waits on it forever; an op already at 0 was queued and completed and its
+        // handler will release the accounting itself once these locks drop.
+        for(auto& [_idx, _data] : _intercept_data)
+        {
+            if(!_data) continue;
+
+            if(get_core_table()->hsa_signal_load_scacquire_fn(_data->rocp_signal) < 1) continue;
+
+            _data->accounting_released = true;
+            if(_data->correlation_id) _data->correlation_id->sub_ref_count();
+            if(get_active_signals()) get_active_signals()->fetch_sub(1);
+
+            // Detach this signal and give the pool entry a fresh one: a queued op's handler may run
+            // after finalize clears the pool. A never-queued op leaks its data, this signal and its
+            // async-handler registration rather than risk a use-after-free on the pool.
+            if(auto* _pooled = _data->rocp_pooled_signal)
+            {
+                _pooled->get().value = {};
+                construct_hsa_signal(_pooled->get(), 0, 0, nullptr, 0);
+                _data->rocp_pooled_signal = nullptr;
+                ROCP_WARNING_IF(!_pooled->release())
+                    << "failed to release a detached async-copy pool entry";
+            }
+        }
         _intercept_locks.clear();
-        _cleanup(true, true);
         return _status;
     }
 
