@@ -101,6 +101,7 @@ typedef enum {
   RCCL_SYMMETRIC_TDM,
   RCCL_AG_GIN_SDMA,     // AllGather via GIN LSA/SDMA
   RCCL_HOST_HIER_ALLREDUCE, // AllReduce as intra-host RS, inter-host AR, intra-host AG on split comms
+  RCCL_SYMMETRIC_HIER,  // Reporting only, like RCCL_SYMMETRIC_TDM: a symmetric dispatch to a hierarchical kernel
   RCCL_ALGO_COUNT
 } rcclAddonAlgos_t;
 
@@ -365,8 +366,8 @@ inline bool rcclEnqueueUsesCe(ncclFunc_t coll, int algo) {
 
 // Decisions preserved when a collective is diverted to ncclEnqueueCheck.
 inline bool rcclEnqueueRunsDecision(ncclFunc_t coll, int algo) {
-  return algo < NCCL_NUM_ALGORITHMS || rcclEnqueueSetupNeedsSwitch(algo) ||
-         algo == RCCL_SYMMETRIC || algo == RCCL_SYMMETRIC_TDM || rcclEnqueueUsesCe(coll, algo);
+  return algo < NCCL_NUM_ALGORITHMS || rcclEnqueueSetupNeedsSwitch(algo) || algo == RCCL_SYMMETRIC ||
+         algo == RCCL_SYMMETRIC_TDM || algo == RCCL_SYMMETRIC_HIER || rcclEnqueueUsesCe(coll, algo);
 }
 // Suspend is in effect, or still queued, and no resume is pending. Shared by
 // the enqueue reject and the collective divert. mem_manager.cc's double-Suspend
