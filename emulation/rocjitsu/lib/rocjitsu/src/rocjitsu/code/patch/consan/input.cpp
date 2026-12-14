@@ -458,7 +458,7 @@ public:
   RegisterSet defined;
   std::map<unsigned, uint32_t> pending, pointers, offsets;
 
-  void advance(const Instruction &inst, uint32_t wave_size, bool scalar_base) {
+  void advance(const Instruction &inst, uint32_t wave_size, IsaFamily arch, bool scalar_base) {
     using namespace cdna5;
     using Op = amdgpu::Operation;
     const InstDefUse effects(inst, wave_size, nullptr, UnknownVgprDefPolicy::ExpandAll);
@@ -504,7 +504,8 @@ public:
         pending[load.sdata] = load.offset;
     }
     if (scalar_base
-            ? exact_encoding(inst, cdna4::build_sopp(cdna4::kSWaitcntSopp, {.simm16 = 0xc07f}))
+            ? inst.amdgpu_operation() == Op::S_WAITCNT &&
+                  amdgpu::decode_legacy_waitcnt(inst.raw_encoding()[0] & 0xffff, arch).lgkmcnt == 0
             : exact_encoding(inst, build_sopp(kSWaitKmcntSopp))) {
       pointers.insert(pending.begin(), pending.end());
       pending.clear();
@@ -1368,7 +1369,8 @@ FailureOr<InputProgram> InputImage::analyze_entry(std::string_view entry, InputE
                                                    : amdgpu::Operation::GLOBAL_STORE_B32);
         if (scalar_store)
           bounded &= state.bound(instruction, argument, extent);
-        state.advance(instruction, program.wave_size, program.publication_scalar_base);
+        state.advance(instruction, program.wave_size, program.target->arch,
+                      program.publication_scalar_base);
         const auto kind = instruction.amdgpu_memory_kind();
         if (kind != amdgpu::MemoryKind::Store && kind != amdgpu::MemoryKind::Atomic)
           continue;
