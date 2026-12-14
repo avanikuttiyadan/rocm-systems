@@ -75,8 +75,8 @@ template <typename Reply>
   return ::grpc::Status::OK;
 }
 
-// The status of a request whose job ID does not fit the C API (char[64]) or
-// has control characters, which rdcd's log would carry; else RDC_ST_OK.
+// The status of a request whose job ID does not fit the C API (char[64]) or is
+// not clean text (rdc_valid_job_id()); else RDC_ST_OK.
 rdc_status_t check_job_id(const std::string& job_id) {
   return rdc_valid_job_id(job_id.data(), job_id.size()) ? RDC_ST_OK : RDC_ST_BAD_PARAMETER;
 }
