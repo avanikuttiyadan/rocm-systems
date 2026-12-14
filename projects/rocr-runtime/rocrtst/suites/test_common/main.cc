@@ -385,7 +385,7 @@ TEST(rocrtstFunc, IPC_RepeatedHandle) {
   RunGenericTest(&test);
 }
 
-TEST(rocrtstFunc, DISABLED_Signal_Kernel_Set) {
+TEST(rocrtstFunc, Signal_Kernel_Set) {
     SignalKernelTest sk(SET);
     if (!RunCustomTestProlog(&sk)) return;
     sk.TestSignalKernelSet();
@@ -399,7 +399,7 @@ TEST(rocrtstFunc, DISABLED_Signal_Kernel_Multi_Set) {
     RunCustomTestEpilog(&sk);
 }
 
-TEST(rocrtstFunc, DISABLED_Signal_Kernel_Wait) {
+TEST(rocrtstFunc, Signal_Kernel_Wait) {
     SignalKernelTest sw(WAIT);
     if (!RunCustomTestProlog(&sw)) return;
     sw.TestSignalKernelWait();
@@ -850,7 +850,7 @@ TEST(rocrtstFunc, Device_Mem_No_Host_Access_Enabled_Test) {
     RunCustomTestEpilog(&dm);
 }
 
-TEST(rocrtstFunc, DISABLED_DebugBasicTests) {
+TEST(rocrtstFunc, DebugBasicTests) {
     DebugBasicTest mt;
     if (!RunCustomTestProlog(&mt)) return;
     mt.VectorAddDebugTrapTest();

@@ -59,6 +59,14 @@
 
 static unsigned int NumOfKernels = 1;
 
+static uint64_t GetTimeoutTimestamp(uint32_t timeout_seconds) {
+  uint64_t freq;
+  hsa_system_get_info(HSA_SYSTEM_INFO_TIMESTAMP_FREQUENCY, &freq);
+  uint64_t now;
+  hsa_system_get_info(HSA_SYSTEM_INFO_TIMESTAMP, &now);
+  return now + freq * timeout_seconds;
+}
+
 #define ASSERT_MSG(C, err) { \
   if (C == 1) { \
   std::cout << err << std::endl; \
@@ -284,8 +292,12 @@ void SignalKernelTest::KernelSetFunction(SignalKernelType type_) {
       }
     }
 
-    // Wait on the completion signal
-    hsa_signal_wait_relaxed(completion_signal, HSA_SIGNAL_CONDITION_EQ, 0, UINT64_MAX, HSA_WAIT_STATE_BLOCKED);
+    // Wait on the completion signal with 30-second timeout
+    uint64_t timeout = GetTimeoutTimestamp(30);
+    hsa_signal_value_t result = hsa_signal_wait_relaxed(completion_signal,
+        HSA_SIGNAL_CONDITION_EQ, 0, timeout, HSA_WAIT_STATE_BLOCKED);
+    ASSERT_EQ(result, 0) << "Kernel dispatch timed out after 30s — "
+        "possible CPU-to-GPU memory coherence failure (ROCR/driver issue)";
 
     // Check kernel signal
     for (unsigned int k = 0; k < NumOfKernels; ++k) {
@@ -466,8 +478,12 @@ void SignalKernelTest::TestSignalKernelMultiWait(void) {
     for (unsigned int k = 0; k < NumOfKernels; ++k) {
       kernel_signal[k].handle = 0;
     }
-    // Wait on the completion signal
-    hsa_signal_wait_relaxed(completion_signal, HSA_SIGNAL_CONDITION_EQ, 0, UINT64_MAX, HSA_WAIT_STATE_BLOCKED);
+    // Wait on the completion signal with 30-second timeout
+    uint64_t timeout_mw = GetTimeoutTimestamp(30);
+    hsa_signal_value_t result_mw = hsa_signal_wait_relaxed(completion_signal,
+        HSA_SIGNAL_CONDITION_EQ, 0, timeout_mw, HSA_WAIT_STATE_BLOCKED);
+    ASSERT_EQ(result_mw, 0) << "MultiWait kernel dispatch timed out after 30s — "
+        "possible CPU-to-GPU memory coherence failure (ROCR/driver issue)";
 
     // Check kernel signal
     ASSERT_EQ(0, (int)kernel_signal->handle);
