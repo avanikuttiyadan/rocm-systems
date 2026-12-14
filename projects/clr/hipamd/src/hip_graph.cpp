@@ -87,6 +87,18 @@ static bool ihipGraphHasActiveCapture(hip::Graph* graph) {
   return false;
 }
 
+//! True when an active stream capture, including an invalidated one not yet ended, records
+//! into `graph` itself.
+static bool ihipGraphIsActiveCaptureGraph(hip::Graph* graph) {
+  amd::ScopedLock lock(g_streamSetLock);
+  for (auto stream : g_allCapturingStreams) {
+    if (stream->GetCaptureGraph() == graph) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Accepts a linear 3D description (no arrays, unit height/depth, zero positions) on a 1D-family node.
 inline bool ihipMemcpy3DParmsAsLinear(const hipMemcpy3DParms* params, void** dst,
                                       const void** src, size_t* count) {
@@ -1464,6 +1476,11 @@ hipError_t hipStreamBeginCaptureToGraph(hipStream_t stream, hipGraph_t graph,
     HIP_RETURN(hipErrorInvalidValue);
   }
   hip::Graph* g = reinterpret_cast<hip::Graph*>(graph);
+  // Each capture owns the graph it records into, so a second capture into the same graph
+  // would destroy it twice. CUDA rejects it with the same error.
+  if (ihipGraphIsActiveCaptureGraph(g)) {
+    HIP_RETURN(hipErrorIllegalState);
+  }
   const std::vector<Node> nodes = g->GetNodes();
   for (auto& node : nodes) {
     g->AddManualNodeDuringCapture(node);
