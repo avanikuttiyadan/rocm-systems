@@ -4638,6 +4638,8 @@ set(_rj_hook_interposer_cases
     PrivateKfdOverwriteDuringStartupPreservesRouting
     LingeringCloseDoesNotPinLocalVm
     Dup2WaitingForCloseDefersCancellation
+    RouteWaitAllowsThreadExitFromSignal
+    FopenOfSameInodeRetiresPendingClose
     SyncFilePublicationSurvivesConcurrentOpenAndReplacement
     PrimePublicationSurvivesKfdReuseAndRedirectedOpen
     PrivateKfdReopenInAStaleSlotSurvivesClose
@@ -4725,6 +4727,7 @@ set(_rj_interposer_dup_tests
     FinalDrmCloseWaitsForSnapshotOnWritebackFailure
     DupKeepsKfdRoutingAfterPrimaryClose
     FcntlDupfdKeepsKfdRouting
+    KfdDuplicatesDoNotNeedNewIdentityRegistrations
     Dup2OverPrimaryInvalidatesKfdIdentity
     Dup2OntoFreshFdRoutesKfd
     Dup3RoutesKfdAndRejectsSameFd
@@ -4752,6 +4755,7 @@ if(NOT RJ_ENABLE_TSAN)
         LingeringReplacementAllowsIndependentKfdOpen
         CancelledLingeringCloseReleasesItsSlot
         Dup2WaitingForCloseDefersCancellation
+        RouteWaitAllowsThreadExitFromSignal
         LingeringCloseDoesNotPinLocalVm
     )
     # Keep the Unix socket path short even in a deep build directory.
@@ -4816,6 +4820,8 @@ if(NOT (RJ_ENABLE_UBSAN AND RJ_UBSAN_VPTR))
     if(NOT RJ_ENABLE_TSAN)
         list(
             APPEND _rj_interposer_dup_tests
+            FopenOfSameInodeRetiresPendingClose
+            StaleKfdEntryDoesNotSerializeSocketLinger
             OrdinaryOpenCanReuseLingeringSlot
             SyncFilePublicationSurvivesConcurrentOpenAndReplacement
             PrimePublicationSurvivesKfdReuseAndRedirectedOpen
