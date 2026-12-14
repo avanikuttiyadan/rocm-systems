@@ -6,6 +6,14 @@ Full documentation for ROCm Systems Profiler is available at [https://rocm.docs.
 
 ## ROCm Systems Profiler 1.12.0 for ROCm 10.4 (unreleased)
 
+### Added
+
+- `rocsys export schema` writes every option `rocsys` reads as JSON to
+  `rocsys-schema.json`, or to the file `--output` names (`--output -` for standard
+  output), grouped by mode: `common` for the `rocsys` options and `profile` for the options of
+  `rocsys profile`. Each option lists its spelling, type, choices, environment variable,
+  and what else it sets, so tools such as ROCm Optiq can build a `rocsys` command line.
+
 ### Changed
 
 - `rocsys <subcommand> --traces` now takes every ROCm domain the installed ROCprofiler-SDK

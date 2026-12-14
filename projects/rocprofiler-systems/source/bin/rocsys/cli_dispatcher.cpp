@@ -2,12 +2,16 @@
 // SPDX-License-Identifier: MIT
 
 #include "cli_dispatcher.hpp"
+#include "rocsys/schema_export.hpp"
 
 #include <fmt/base.h>
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 
 #include <algorithm>
 #include <cstddef>
+#include <initializer_list>
+#include <optional>
 #include <ostream>
 #include <span>
 #include <string>
@@ -28,6 +32,9 @@ constexpr std::string_view k_output_short    = "-o";
 constexpr std::string_view k_output_long     = "--output";
 constexpr std::string_view k_output_long_eq  = "--output=";
 constexpr std::string_view k_output_short_eq = "-o=";
+constexpr std::string_view k_export          = "export";
+constexpr std::string_view k_export_schema   = "schema";
+constexpr std::string_view k_export_summary  = "Export the option schema as JSON";
 constexpr std::size_t      k_min_name_column = 14;
 constexpr std::string_view k_docs_url =
     "https://rocm.docs.amd.com/projects/rocprofiler-systems/en/latest/";
@@ -201,6 +208,99 @@ check_separator(dispatch_result result, int argc, char** argv, std::string_view 
     return result;
 }
 
+/// Where `export schema` writes, or what is wrong with the words after it.
+struct export_output
+{
+    std::string_view path;
+    std::string      error;
+};
+
+/// The path of "--output=<path>" or "-o=<path>"; nothing for any other token.
+[[nodiscard]] std::optional<std::string_view>
+joined_output_path(std::string_view token)
+{
+    for(const auto prefix : { k_output_long_eq, k_output_short_eq })
+    {
+        if(token.starts_with(prefix))
+        {
+            return token.substr(prefix.size());
+        }
+    }
+    return std::nullopt;
+}
+
+/// The file named by @p options, the words after `export schema`: k_default_schema_file
+/// when there are none, else the path of their one --output or -o.
+[[nodiscard]] export_output
+schema_output(std::span<char*> options, std::string_view command)
+{
+    if(options.empty())
+    {
+        return { .path = k_default_schema_file };
+    }
+    const auto unexpected = [command](std::string_view token) {
+        return export_output{ .error = fmt::format(
+                                  "error: unexpected argument '{}' after '{}'", token,
+                                  command) };
+    };
+    const auto first    = as_text(options.front());
+    const auto joined   = joined_output_path(first);
+    const bool separate = first == k_output_long || first == k_output_short;
+    if(!separate && !joined)
+    {
+        return unexpected(first);
+    }
+    const std::size_t used = separate ? 2 : 1;
+    auto              path = joined.value_or(std::string_view{});
+    if(separate && options.size() > 1)
+    {
+        path = as_text(options[1]);
+    }
+    if(path.empty())
+    {
+        return { .error = fmt::format("error: option '{}' requires a path",
+                                      first.substr(0, first.find('='))) };
+    }
+    if(options.size() > used)
+    {
+        return unexpected(as_text(options[used]));
+    }
+    return { .path = path };
+}
+
+/// `export` and what follows it: its help, `export schema`, or an error.
+[[nodiscard]] dispatch_result
+export_dispatch(int argc, char** argv, std::string_view program)
+{
+    const auto args = payload(argc, argv, payload_index(true));
+    if(std::ranges::any_of(args, is_bare_help_flag, as_text))
+    {
+        return { .kind = dispatch_kind::show_export_help };
+    }
+    const auto hint =
+        fmt::format("hint: run '{} {} --help' for what it exports.", program, k_export);
+    if(args.empty())
+    {
+        return { .kind          = dispatch_kind::error,
+                 .error_message = fmt::format("error: name what to export: {} {} {}\n{}",
+                                              program, k_export, k_export_schema, hint) };
+    }
+    if(as_text(args.front()) != k_export_schema)
+    {
+        return { .kind          = dispatch_kind::error,
+                 .error_message = fmt::format("error: unknown export '{}'\n{}",
+                                              as_text(args.front()), hint) };
+    }
+    const auto output = schema_output(
+        args.subspan(1), fmt::format("{} {} {}", program, k_export, k_export_schema));
+    if(!output.error.empty())
+    {
+        return { .kind          = dispatch_kind::error,
+                 .error_message = fmt::format("{}\n{}", output.error, hint) };
+    }
+    return { .kind = dispatch_kind::export_schema, .output_path = output.path };
+}
+
 // Scan the tool's own options (tokens after argv0 / the verb, before "--").
 // When @p flag is "-o", also treat --output, --output=…, and -o=… as present.
 [[nodiscard]] bool
@@ -244,6 +344,10 @@ parse_dispatch(int argc, char** argv, std::string_view program)
     if(first == k_version_long)
     {
         return { .kind = dispatch_kind::show_version };
+    }
+    if(first == k_export)
+    {
+        return export_dispatch(argc, argv, program);
     }
 
     const auto found = std::ranges::find(k_subcommands, first, &subcommand_spec::name);
@@ -323,6 +427,7 @@ print_help(std::ostream& out, std::string_view program, std::string_view options
         subcommands +=
             fmt::format("  {:<{}}{}\n", spec.name, k_name_column, spec.description);
     }
+    subcommands += fmt::format("  {:<{}}{}\n", k_export, k_name_column, k_export_summary);
 
     out << fmt::format(
         R"(Usage:
@@ -341,6 +446,7 @@ rocsys options:
   {program} --trace hip mpi -- ./app
   {program} instrument -- ./app
   {program} rewrite -- ./app
+  {program} export schema
 
 Use '{program} <subcommand> --help' for subcommand-specific options.
 {details}
@@ -371,6 +477,37 @@ print_subcommand_help(std::ostream& out, std::string_view program,
         fmt::arg("tool", spec.binary_name),
         fmt::arg("options",
                  spec.takes_rocsys_options ? options_text : std::string_view{}));
+}
+
+void
+print_export_help(std::ostream& out, std::string_view program)
+{
+    auto modes = std::vector<std::string_view>{ rocsys::k_common_mode };
+    for(const auto& spec : k_subcommands)
+    {
+        if(spec.make_catalog != nullptr)
+        {
+            modes.push_back(spec.name);
+        }
+    }
+    out << fmt::format(
+        R"(Usage:
+  {program} {export} {schema} [-o, --output <path>]
+
+{summary}.
+
+  {schema}  Every option rocsys reads, as JSON, written to {default} in the
+          current directory, or to the --output path; '--output {stdout}' writes
+          to standard output. An existing file is replaced. Each option is under
+          a mode: {common} for the rocsys options, which every subcommand takes,
+          or the subcommand whose option it is.
+          Modes: {modes}
+)",
+        fmt::arg("program", program), fmt::arg("export", k_export),
+        fmt::arg("schema", k_export_schema), fmt::arg("summary", k_export_summary),
+        fmt::arg("default", k_default_schema_file), fmt::arg("stdout", k_standard_output),
+        fmt::arg("common", rocsys::k_common_mode),
+        fmt::arg("modes", fmt::join(modes, ", ")));
 }
 
 }  // namespace rocprofsys::cli

@@ -10,6 +10,7 @@
 #include "common/tool_runner.hpp"
 #include "rocsys/options.hpp"
 #include "rocsys/profile/schema.hpp"
+#include "rocsys/schema_export.hpp"
 #include "rocsys/verb/help.hpp"
 #include "rocsys/verb/parse.hpp"
 
@@ -19,6 +20,7 @@
 #include "core/sdk/tracing-config.hpp"
 #include "parser/schema.hpp"
 
+#include <nlohmann/json_fwd.hpp>
 #include <timemory/utility/argparse.hpp>
 
 #include <stdlib.h>  // POSIX ::setenv
@@ -28,6 +30,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -41,6 +44,7 @@
 namespace
 {
 constexpr int              k_exec_failure_status = 127;
+constexpr int              k_json_indent         = 2;
 constexpr std::string_view k_output_prefix       = "ROCPROFSYS: ";
 
 // enable_version exits on success. The exit below runs only if that action did not.
@@ -337,6 +341,34 @@ print_verb_help(const rocprofsys::cli::dispatch_result& parsed, std::string_view
     return EXIT_SUCCESS;
 }
 
+/// Write the option schema to @p path, or to standard output for k_standard_output.
+[[nodiscard]] int
+write_schema(std::string_view path, std::string_view program)
+{
+    const auto text =
+        rocprofsys::rocsys::export_schema(installed_rocm_domains()).dump(k_json_indent);
+    if(path == rocprofsys::cli::k_standard_output)
+    {
+        std::cout << text << '\n';
+        return EXIT_SUCCESS;
+    }
+    auto file = std::ofstream{ std::string{ path } };
+    if(file)
+    {
+        file << text << '\n';
+        file.close();
+    }
+    if(!file)
+    {
+        const int write_error = errno;
+        std::cerr << program << ": failed to write '" << path
+                  << "': " << std::strerror(write_error) << '\n';
+        return EXIT_FAILURE;
+    }
+    std::cout << program << ": wrote the option schema to " << path << '\n';
+    return EXIT_SUCCESS;
+}
+
 /// One rocsys option in full, as "rocsys trace --help" asks for "--trace".
 [[nodiscard]] int
 print_option_help(const rocprofsys::cli::dispatch_result& parsed)
@@ -371,6 +403,11 @@ main(int argc, char** argv)
             return print_option_help(parsed);
         case rocprofsys::cli::dispatch_kind::show_version:
             return exit_with_version(program);
+        case rocprofsys::cli::dispatch_kind::show_export_help:
+            rocprofsys::cli::print_export_help(std::cout, program);
+            return EXIT_SUCCESS;
+        case rocprofsys::cli::dispatch_kind::export_schema:
+            return write_schema(parsed.output_path, program);
         case rocprofsys::cli::dispatch_kind::error:
             std::cerr << parsed.error_message << '\n';
             return EXIT_FAILURE;

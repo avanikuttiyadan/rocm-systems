@@ -163,6 +163,29 @@ Subcommands
      - Profiles a Python application through ``rocprof-sys-python``. Its flags are the Python-script options, such as ``-b``, ``-I``, and ``-E``, not ``--preset``.
      - :doc:`profiling-python-scripts`
 
+``rocsys --help`` also lists ``export``, which runs no tool. See
+:ref:`rocsys-export-schema`.
+
+.. _rocsys-export-schema:
+
+Exporting the option schema
+===========================
+
+``rocsys export schema`` writes every option ``rocsys`` reads as JSON, so a program such
+as ROCm Optiq can build a ``rocsys`` command line from it. It writes
+``rocsys-schema.json`` in the current directory, replacing a file of that name.
+``--output <path>`` (or ``-o <path>``) names another file, and ``--output -`` writes to
+standard output:
+
+.. code-block:: shell
+
+   rocsys export schema
+   rocsys export schema --output /tmp/rocsys-schema.json
+   rocsys export schema --output - | jq '.schemas[].mode'
+
+The document has a ``version``, the ROCm Systems Profiler version, and a ``schemas``
+array. Each entry of ``schemas`` has a ``mode`` and the ``parameters`` of that mode.
+
 Examples
 ========
 

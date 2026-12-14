@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -75,6 +76,7 @@ class TestRocsys(RocprofsysTest):
                 r"rocsys -- \./app",
                 r"rocsys profile -- \./app",
                 r"rocsys --trace hip mpi -- \./app",
+                r"(?m)^  export +Export the option schema as JSON$",
             ],
         )
 
@@ -456,6 +458,87 @@ class TestRocsys(RocprofsysTest):
                 r"Quick start:",
             ],
             fail_regex=[r"Run 'rocprof-sys-run --help' to list them", r"\n  -[a-zA-Z], "],
+        )
+
+    @pytest.mark.timeout(15)
+    def test_export_schema_writes_the_default_file(self, tmp_path: Path) -> None:
+        result = self.run_test(
+            "baseline",
+            target=self.target,
+            run_args=["export", "schema"],
+            working_directory=tmp_path,
+            fail_on_not_found=True,
+        )
+        self.assert_regex(
+            result,
+            pass_regex=[r"rocsys: wrote the option schema to rocsys-schema\.json"],
+        )
+        document = json.loads((tmp_path / "rocsys-schema.json").read_text())
+        assert [schema["mode"] for schema in document["schemas"]] == [
+            "common",
+            "profile",
+        ]
+        common_ids = [param["id"] for param in document["schemas"][0]["parameters"]]
+        assert common_ids == ["trace", "output_path", "log_level"]
+
+    @pytest.mark.timeout(15)
+    def test_export_schema_output_dash_writes_to_standard_output(self) -> None:
+        result = self.run_test(
+            "baseline",
+            target=self.target,
+            run_args=["export", "schema", "--output", "-"],
+            fail_on_not_found=True,
+        )
+        self.assert_regex(
+            result,
+            pass_regex=[
+                r'"mode": "common"',
+                r'"mode": "profile"',
+                r'"arg": "--trace"',
+                r'"arg": "--output-format"',
+                r'"choice_flags": \{',
+                r'"version": "\d+\.\d+\.\d+',
+            ],
+        )
+
+    @pytest.mark.timeout(15)
+    def test_export_schema_to_a_missing_directory_fails(self, tmp_path: Path) -> None:
+        target = tmp_path / "missing" / "schema.json"
+        result = self.run_test(
+            "baseline",
+            target=self.target,
+            run_args=["export", "schema", "--output", str(target)],
+            fail_on_pass=True,
+            fail_on_not_found=True,
+        )
+        self.assert_regex(
+            result,
+            pass_regex=[
+                (
+                    rf"rocsys: failed to write '{re.escape(str(target))}': "
+                    r"No such file or directory"
+                )
+            ],
+            use_abort_fail_regex=False,
+        )
+        assert not target.exists()
+
+    @pytest.mark.timeout(15)
+    def test_export_without_a_target_fails(self) -> None:
+        result = self.run_test(
+            "baseline",
+            target=self.target,
+            run_args=["export"],
+            fail_on_pass=True,
+            fail_on_not_found=True,
+        )
+        self.assert_regex(
+            result,
+            pass_regex=[
+                r"error: name what to export: rocsys export schema",
+                r"hint: run 'rocsys export --help' for what it exports\.",
+            ],
+            use_abort_fail_regex=False,
         )
 
     @pytest.mark.timeout(15)

@@ -27,6 +27,8 @@ enum class dispatch_kind : std::uint8_t
     show_subcommand_help,
     show_option_help,
     show_version,
+    show_export_help,
+    export_schema,
     run_subcommand,
     error
 };
@@ -57,6 +59,11 @@ struct subcommand_spec
     // application. Null: the options rocsys does not own go to the tool.
     make_catalog_t make_catalog = nullptr;
 };
+
+/// The file `export schema` writes when no --output names one.
+inline constexpr std::string_view k_default_schema_file = "rocsys-schema.json";
+/// The --output value of `export schema` that writes to standard output.
+inline constexpr std::string_view k_standard_output = "-";
 
 struct forward_options
 {
@@ -142,14 +149,21 @@ struct dispatch_result
     bool strip_subcommand = false;
     // For show_help and show_subcommand_help, the text after "--help=".
     std::string_view topic;
+    // For export_schema, the file to write: k_default_schema_file, the --output value,
+    // or k_standard_output.
+    std::string_view output_path;
     // For error, and for show_option_help when no option has that name.
     std::string error_message;
 };
 
 /**
- * Classify a `rocsys` invocation into help, version, a subcommand to run, or error.
- * Does not execute anything. @p program is the basename used in error text; the caller
- * computes it once so help and errors use the same name.
+ * Classify a `rocsys` invocation into help, version, an export, a subcommand to run, or
+ * error. Does not execute anything. @p program is the basename used in error text; the
+ * caller computes it once so help and errors use the same name.
+ * `export schema` is the only export. It writes k_default_schema_file unless
+ * `--output <path>`, `--output=<path>`, `-o <path>`, or `-o=<path>` follows it. `export`
+ * with a help flag asks for its help; with nothing, another word, an --output without a
+ * path, or any other word after `schema`, it is an error.
  * `-h`, `-?`, or `--help` before `--` asks for the subcommand's rocsys help.
  * `--help=<topic>` is answered by rocsys for a subcommand with make_catalog, and is
  * the tool's, so it is forwarded, for any other. Any other command of a subcommand
@@ -179,5 +193,10 @@ print_help(std::ostream& out, std::string_view program, std::string_view options
 void
 print_subcommand_help(std::ostream& out, std::string_view program,
                       const subcommand_spec& spec, std::string_view options_text);
+
+/// The help of `export`: what `export schema` writes, and the modes it groups the
+/// options by: common, then each subcommand with make_catalog.
+void
+print_export_help(std::ostream& out, std::string_view program);
 
 }  // namespace rocprofsys::cli

@@ -125,6 +125,26 @@ expect_subcommand_help(std::initializer_list<const char*> tokens, std::string_vi
     ASSERT_NE(result.spec, nullptr);
     EXPECT_EQ(result.spec->name, name);
 }
+
+void
+expect_export_error(std::initializer_list<const char*> tokens, std::string_view message)
+{
+    auto       args   = argv_builder(tokens);
+    const auto result = parse_dispatch(args.argc(), args.argv(), "rocsys");
+    EXPECT_EQ(result.kind, dispatch_kind::error) << message;
+    EXPECT_EQ(result.error_message,
+              std::string{ message } +
+                  "hint: run 'rocsys export --help' for what it exports.");
+}
+
+void
+expect_export_output(std::initializer_list<const char*> tokens, std::string_view path)
+{
+    auto       args   = argv_builder(tokens);
+    const auto result = parse_dispatch(args.argc(), args.argv(), "rocsys");
+    EXPECT_EQ(result.kind, dispatch_kind::export_schema) << args.storage.at(3);
+    EXPECT_EQ(result.output_path, path) << args.storage.at(3);
+}
 }  // namespace
 
 TEST(cli_dispatcher_test, no_args_shows_help)
@@ -653,4 +673,86 @@ TEST(cli_dispatcher_test, print_help_lists_subcommands_and_example)
     EXPECT_LT(causal, instrument);
     EXPECT_LT(instrument, rewrite);
     EXPECT_LT(rewrite, python);
+    const auto export_row =
+        text.find("\n  export        Export the option schema as JSON\n");
+    ASSERT_NE(export_row, std::string::npos) << text;
+    EXPECT_LT(python, export_row);
+    EXPECT_NE(text.find("\n  rocsys export schema\n"), std::string::npos) << text;
+}
+
+TEST(cli_dispatcher_test, export_schema_writes_the_default_file_and_runs_no_subcommand)
+{
+    auto       args   = argv_builder{ "rocsys", "export", "schema" };
+    const auto result = parse_dispatch(args.argc(), args.argv(), "rocsys");
+    EXPECT_EQ(result.kind, dispatch_kind::export_schema);
+    EXPECT_EQ(result.output_path, "rocsys-schema.json");
+    EXPECT_EQ(result.spec, nullptr);
+}
+
+TEST(cli_dispatcher_test, export_schema_output_names_the_file_in_each_spelling)
+{
+    expect_export_output({ "rocsys", "export", "schema", "--output", "out/a.json" },
+                         "out/a.json");
+    expect_export_output({ "rocsys", "export", "schema", "--output=out/a.json" },
+                         "out/a.json");
+    expect_export_output({ "rocsys", "export", "schema", "-o", "out/a.json" },
+                         "out/a.json");
+    expect_export_output({ "rocsys", "export", "schema", "-o=out/a.json" }, "out/a.json");
+    expect_export_output({ "rocsys", "export", "schema", "--output", "-" }, "-");
+}
+
+TEST(cli_dispatcher_test, export_schema_output_needs_one_path_and_nothing_after_it)
+{
+    expect_export_error({ "rocsys", "export", "schema", "--output" },
+                        "error: option '--output' requires a path\n");
+    expect_export_error({ "rocsys", "export", "schema", "-o=" },
+                        "error: option '-o' requires a path\n");
+    expect_export_error(
+        { "rocsys", "export", "schema", "-o", "a.json", "b.json" },
+        "error: unexpected argument 'b.json' after 'rocsys export schema'\n");
+    expect_export_error(
+        { "rocsys", "export", "schema", "--output=a.json", "--output=b.json" },
+        "error: unexpected argument '--output=b.json' after 'rocsys export schema'\n");
+}
+
+TEST(cli_dispatcher_test, a_help_flag_after_export_shows_its_help)
+{
+    for(const char* flag : { "--help", "-h", "-?" })
+    {
+        auto bare        = argv_builder{ "rocsys", "export", flag };
+        auto with_target = argv_builder{ "rocsys", "export", "schema", flag };
+        EXPECT_EQ(parse_dispatch(bare.argc(), bare.argv(), "rocsys").kind,
+                  dispatch_kind::show_export_help)
+            << flag;
+        EXPECT_EQ(parse_dispatch(with_target.argc(), with_target.argv(), "rocsys").kind,
+                  dispatch_kind::show_export_help)
+            << flag;
+    }
+}
+
+TEST(cli_dispatcher_test, export_needs_exactly_one_known_target)
+{
+    expect_export_error({ "rocsys", "export" },
+                        "error: name what to export: rocsys export schema\n");
+    expect_export_error({ "rocsys", "export", "presets" },
+                        "error: unknown export 'presets'\n");
+    expect_export_error(
+        { "rocsys", "export", "schema", "out.json" },
+        "error: unexpected argument 'out.json' after 'rocsys export schema'\n");
+}
+
+TEST(cli_dispatcher_test, export_help_names_the_target_and_the_modes)
+{
+    std::ostringstream out;
+    rocprofsys::cli::print_export_help(out, "rocsys");
+    const auto text = out.str();
+    EXPECT_EQ(text.rfind("Usage:\n  rocsys export schema [-o, --output <path>]\n\n"
+                         "Export the option schema as JSON.\n",
+                         0),
+              0U)
+        << text;
+    EXPECT_NE(text.find("written to rocsys-schema.json in the"), std::string::npos)
+        << text;
+    EXPECT_NE(text.find("'--output -' writes"), std::string::npos) << text;
+    EXPECT_NE(text.find("          Modes: common, profile\n"), std::string::npos) << text;
 }
