@@ -213,6 +213,11 @@ WORKLOAD_CONFIGS = {
                 "--expert_model_parallel_size 8 "
                 "--expert_tensor_parallel_size 2 "
                 "--recompute_num_layers 36",
+            # VALIDATION ONLY, drop before merge: INFO shows which peers each
+            # rank connects to ("via NET/IB"), to confirm the EP all-to-all
+            # crosses nodes.
+            "NCCL_DEBUG": "INFO",
+            "NCCL_DEBUG_SUBSYS": "INIT,NET",
         },
         "slurm_partition": "meta64",
         "gpus_per_node": 8,
