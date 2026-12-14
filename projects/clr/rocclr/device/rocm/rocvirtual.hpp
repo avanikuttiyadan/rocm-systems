@@ -381,7 +381,7 @@ class VirtualGPU : public device::VirtualDevice {
     //! slot, creating one when none is idle. nullptr if creation failed.
     virtual ProfilingSignal* TakeIdleSignal(bool interrupt) = 0;
 
-    //! Keeps a signal the ring no longer holds, a new one, or a taken one that went unused, until a
+    //! Keeps a signal the ring no longer holds (a new one, or a taken one that went unused) until a
     //! swap or the ring needs it. Each tracker owns its idle signals and releases them when
     //! destroyed.
     virtual void KeepIdleSignal(ProfilingSignal* signal) = 0;
@@ -528,6 +528,12 @@ class VirtualGPU : public device::VirtualDevice {
   //! Proves reuse from host memory instead of reading every signal, and rearms signals ahead of
   //! use with one flush per batch. For device-memory signals, where every host access crosses
   //! PCIe.
+  //!
+  //! Signals the ring does not hold wait, armed, in idle lists by kind (KeepIdleSignal):
+  //! interrupt, plain in device memory and plain in host memory. Plain signals are created in
+  //! batches in device memory; when that runs out, a batch falls back to host memory.
+  //! TakeIdleSignal hands out interrupt and plain signals, TakeHostSignal host-memory ones for
+  //! the uses PlaceForUse puts in host memory.
   class RetiringSignalTracker final : public HwQueueTracker {
    public:
     RetiringSignalTracker(const VirtualGPU& gpu)
@@ -555,11 +561,9 @@ class VirtualGPU : public device::VirtualDevice {
     //! and the synchronize. Any other use, which a GPU waiter or a sync may read, gets a
     //! device-memory signal.
     void PlaceForUse(bool host_memory) override;
-    //! Returns an armed signal of the requested kind, for ActiveSignal's swaps and, plain, for
-    //! ring growth, ReplaceHeldSignal and PlaceForUse. Interrupt: an idle one, else a new one.
-    //! Plain: an idle device-memory one, else one of a new batch; if a batch fell back to host
-    //! memory, idle host-memory signals are reused first. Device-memory plain signals swapped out
-    //! of the ring are reused by the next plain request, host-memory ones by TakeHostSignal.
+    //! Returns an armed signal of the requested kind: an idle one, else a new one (plain ones are
+    //! created in a batch). Plain signals are preferred in device memory; after a batch fell back
+    //! to host memory, idle host-memory signals are used before allocating again.
     ProfilingSignal* TakeIdleSignal(bool interrupt) override;
     //! Files an armed signal under its kind: interrupt, plain in host memory, or plain in device
     //! memory

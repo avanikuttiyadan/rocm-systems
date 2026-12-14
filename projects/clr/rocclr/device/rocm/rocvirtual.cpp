@@ -1021,7 +1021,8 @@ void VirtualGPU::RetiringSignalTracker::PlaceForUse(bool host_memory) {
   if (replacement == nullptr) {
     return;
   }
-  // A device allocation that fell back to host memory leaves nothing better to swap in
+  // TakeIdleSignal may have just created a batch that fell back to host memory (the early exit
+  // above only covers an earlier fallback): there is nothing better to swap in
   if (replacement->in_device_memory_ == current->in_device_memory_) {
     KeepIdleSignal(replacement);
     return;
@@ -1083,8 +1084,7 @@ ProfilingSignal* VirtualGPU::RetiringSignalTracker::TakeIdleSignal(bool interrup
     idle_irq_signals_.pop_back();
     return signal;
   }
-  // Plain: an idle device-memory signal, else one of a new batch. A plain swap-in from ActiveSignal
-  // gets one too; PlaceForUse then puts the memory kind the use needs in the slot.
+  // Plain: prefer a device-memory signal, and allocate a new batch when no idle one is left
   if (idle_device_signals_.empty()) {
     // Device memory ran out (the last batch fell back to host memory): reuse idle host signals and
     // allocate only when no idle signal is left, which also tries device memory again. New
