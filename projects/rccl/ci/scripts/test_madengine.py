@@ -193,9 +193,26 @@ WORKLOAD_CONFIGS = {
         # 3.2x (BF16) and 3.7x (FP8) a steady iteration and leave the next two
         # elevated. Primus averages from iteration 3, so 15 iterations give 13
         # measured ones at ~65 s (BF16) and ~116 s (FP8) each.
+        #
+        # Layout TP2 x PP1 x EP8 x ETP2 on 16 GPUs. The shipped TP1 x PP2 x
+        # EP8 keeps every EP group (ranks 0-7, 8-15) inside one node, so the
+        # MoE all-to-all never leaves XGMI and only the pipeline P2P crosses
+        # the fabric. With ETP2 an EP group is the even ranks 0,2,..,14: four
+        # per node, so the all-to-all goes over IB, and so do the dense
+        # gradient/parameter collectives (the DP group is that same set).
+        # The overrides MAD adds at <= 16 GPUs assume PP2 x VP2:
+        # recompute_num_layers 9 is 36 / (2 * 2), every layer of a chunk. One
+        # PP1 stage holds all 36, so the count follows (extra args come last,
+        # so they win). VP has to be off: an interleaved schedule needs PP > 1.
         "env_vars": {
             "PRIMUS_TRAIN_ITERS": "15",
             "PRIMUS_DISABLE_PROFILE": "1",
+            "PRIMUS_EXTRA_ARGS": "--tensor_model_parallel_size 2 "
+                "--pipeline_model_parallel_size 1 "
+                "--virtual_pipeline_model_parallel_size null "
+                "--expert_model_parallel_size 8 "
+                "--expert_tensor_parallel_size 2 "
+                "--recompute_num_layers 36",
         },
         "slurm_partition": "meta64",
         "gpus_per_node": 8,
