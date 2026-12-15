@@ -260,13 +260,13 @@ collects the same three groups for the same application with the following comma
 
 .. code-block:: bash
 
-   rocprofv3 --replay-mode kernel --kernel-replay-beta-enabled \
+   ./build/bin/rocprofv3 --replay-mode kernel --kernel-replay-beta-enabled \
        --pmc SQ_WAVES SQ_INSTS_VALU GRBM_COUNT \
        --pmc SQ_WAVES SQ_INSTS_VALU GRBM_GUI_ACTIVE \
        --pmc SQ_WAVES SQ_INSTS_VALU SQ_INSTS_SMEM \
        --kernel-include-regex stream_ \
        --output-format csv json rocpd -d stream-out -o out \
-       -- ./kernel-replay-stream 1048576 2
+       -- ./build/bin/kernel-replay-stream 1048576 2
 
 The database is ``stream-out/out_results.db``. Its ``pmc_events`` view has one row for each
 counter value, with the dispatch ID in ``dispatch_id`` and the pass in ``replay_pass``. A
@@ -339,7 +339,7 @@ Raw data
 
 .. code-block:: bash
 
-   LD_PRELOAD=./lib/libkernel-replay-stream-client.so ./bin/kernel-replay-stream
+   LD_PRELOAD=./build/lib/libkernel-replay-stream-client.so ./build/bin/kernel-replay-stream
 
 The same run is a test of the samples: ``ctest -R '^kernel-replay-stream$' -V`` in the build
 directory.
@@ -449,13 +449,13 @@ without the tool of this example, and it writes the results to files:
 
 .. code-block:: bash
 
-   rocprofv3 --replay-mode kernel --kernel-replay-beta-enabled \
+   ./build/bin/rocprofv3 --replay-mode kernel --kernel-replay-beta-enabled \
        --pmc SQ_WAVES SQ_INSTS_VALU GRBM_COUNT \
        --pmc SQ_WAVES SQ_INSTS_VALU GRBM_GUI_ACTIVE \
        --pmc SQ_WAVES SQ_INSTS_VALU SQ_INSTS_SMEM \
        --kernel-include-regex stream_ \
        --output-format csv json rocpd -d stream-out -o out \
-       -- ./kernel-replay-stream 1048576 2
+       -- ./build/bin/kernel-replay-stream 1048576 2
 
 * ``--replay-mode kernel`` selects kernel replay, and ``--kernel-replay-beta-enabled``
   acknowledges that it is experimental. Both are needed.
