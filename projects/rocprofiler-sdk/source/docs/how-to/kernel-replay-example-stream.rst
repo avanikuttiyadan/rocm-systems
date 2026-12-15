@@ -23,10 +23,10 @@ For what kernel replay is and how it works, see :ref:`kernel-replay-overview`.
 
 .. note::
 
-   The application and the tool of this example have been compiled, but they have not been run
-   on a GPU yet. **This page shows no output of the example yet.** Each place where output
-   belongs is marked "Output to be added" and gives the command that produces it. The one block
-   of output on this page is from a different program, and the text says so.
+   The output in `Output`_ was recorded on 14 December 2026 on an AMD Instinct MI325X
+   (``gfx942``). Each block says what was left out. The full test output is in
+   `CDash build 4812049 <https://my.cdash.org/build/4812049>`_. One other block, under
+   `The same counters with rocprofv3`_, is from a different program, and the text says so.
 
 Scenario: look for an obvious GPU bottleneck
 ============================================
@@ -191,8 +191,14 @@ Build the SDK with the samples:
 The build gives ``build/bin/kernel-replay-stream``, ``build/lib/libkernel-replay-stream-client.so``,
 and ``build/bin/rocprofv3``.
 
-The example was compiled with ``hipcc`` from ROCm 7.2.4 for ``gfx942``. It has not been run. The
-output that this page shows is from the following run. Nothing else on this page is measured.
+The example was compiled with ``hipcc`` from ROCm 7.2.4 for ``gfx942``, and the SDK's
+continuous integration ran it on 14 December 2026. The output in `Output`_ is from that run:
+Ubuntu 22.04, AMD Instinct MI325X (``gfx942``), tests ``kernel-replay-stream`` and
+``rocprofv3-test-kernel-replay-stream-print-passes``. The full output is in
+`CDash build 4812049 <https://my.cdash.org/build/4812049>`_.
+
+One block on this page is from a different program. It is the terminal output under
+`The same counters with rocprofv3`_, and it comes from the following run.
 
 .. list-table::
    :header-rows: 1
@@ -275,13 +281,23 @@ query adds them up. It gives one row per kernel launch, pass, and counter:
         GROUP BY dispatch_id, name, replay_pass, counter_name
         ORDER BY dispatch_id, replay_pass, counter_name"
 
-.. Output gap 1 of 3: rocpd rows of pmc_events for the example.
+``rocpd query`` printed 117 rows. These are the header and the nine rows of dispatch 1,
+``stream_init``. The rows of the other twelve kernel launches are left out, and so are the
+lines ``Found 1 database files.`` and ``Done. Exiting...``.
 
-.. admonition:: Output to be added: rows of ``pmc_events``
+.. code-block:: text
 
-   The output of the preceding query for this example has not been recorded yet. It will be
-   copied here from a run on an AMD GPU. The preceding ``rocprofv3`` and ``rocpd query``
-   commands produce it.
+    dispatch_id                                                       name  replay_pass    counter_name     value
+              1                stream_init(double*, double*, double*, int)            0      GRBM_COUNT  463121.0
+              1                stream_init(double*, double*, double*, int)            0   SQ_INSTS_VALU  107520.0
+              1                stream_init(double*, double*, double*, int)            0        SQ_WAVES    1024.0
+              1                stream_init(double*, double*, double*, int)            1 GRBM_GUI_ACTIVE  276931.0
+              1                stream_init(double*, double*, double*, int)            1   SQ_INSTS_VALU  107520.0
+              1                stream_init(double*, double*, double*, int)            1        SQ_WAVES    1024.0
+              1                stream_init(double*, double*, double*, int)            2   SQ_INSTS_SMEM    5120.0
+              1                stream_init(double*, double*, double*, int)            2   SQ_INSTS_VALU  107520.0
+              1                stream_init(double*, double*, double*, int)            2        SQ_WAVES    1024.0
+   ...
 
 The ``counters_collection`` view has one row per kernel launch and counter. For a counter that
 several passes collected, such as ``SQ_WAVES`` in this example, ``value`` is the mean over
@@ -294,12 +310,20 @@ those passes:
         FROM counters_collection
         ORDER BY dispatch_id, counter_name"
 
-.. Output gap 2 of 3: rocpd rows of counters_collection for the example.
+``rocpd query`` printed 65 rows, five for each of the 13 kernel launches. These are the
+header and the five rows of dispatch 1. ``SQ_WAVES`` and ``SQ_INSTS_VALU`` were collected on
+every pass, and ``value`` is the mean of the passes. The other rows are left out, and so are
+``Found 1 database files.`` and ``Done. Exiting...``.
 
-.. admonition:: Output to be added: rows of ``counters_collection``
+.. code-block:: text
 
-   The output of the preceding query for this example has not been recorded yet. The preceding
-   ``rocpd query`` command produces it.
+    dispatch_id                                                kernel_name    counter_name     value
+              1                stream_init(double*, double*, double*, int)      GRBM_COUNT  463121.0
+              1                stream_init(double*, double*, double*, int) GRBM_GUI_ACTIVE  276931.0
+              1                stream_init(double*, double*, double*, int)   SQ_INSTS_SMEM    5120.0
+              1                stream_init(double*, double*, double*, int)   SQ_INSTS_VALU  107520.0
+              1                stream_init(double*, double*, double*, int)        SQ_WAVES    1024.0
+   ...
 
 ``rocpd query`` needs the Python package ``pandas``. The database is an SQLite file, so the
 ``sqlite3`` command-line shell runs the same queries: ``sqlite3 -header
@@ -320,20 +344,30 @@ Raw data
 The same run is a test of the samples: ``ctest -R '^kernel-replay-stream$' -V`` in the build
 directory.
 
-The application prints four lines that start with ``[stream]``. When the application ends, the
-tool prints one line for each kernel launch and pass, in this form, and a last line with the
-number of kernel launches, replayed launches, and counter records:
+The application prints four lines that start with ``[stream]`` when it finishes. The tool
+prints one line for each kernel launch and pass as the counters come in, in this form, and a
+last line with the number of kernel launches, replayed launches, and counter records:
 
 .. code-block:: text
 
    [stream-tool] dispatch_id=<dispatch ID> kernel=<kernel name> pass=<pass> <counter>=<value> ...
 
-.. Output gap 3 of 3: terminal output of the tool and the application for the example.
+The test ``kernel-replay-stream`` printed the following. The three lines of dispatch 1 are
+shown, and the lines of the other twelve kernel launches are left out. One SDK log line before
+these lines is left out. The application's four lines are last because its stdout is buffered
+and flushes after the tool has printed.
 
-.. admonition:: Output to be added: what the application and the tool print
+.. code-block:: text
 
-   The terminal output of the preceding command has not been recorded yet. It will be copied
-   here from a run on an AMD GPU.
+   [stream-tool] dispatch_id=1 kernel=stream_init pass=0 SQ_WAVES=1024 SQ_INSTS_VALU=107520 GRBM_COUNT=416793
+   [stream-tool] dispatch_id=1 kernel=stream_init pass=1 SQ_WAVES=1024 SQ_INSTS_VALU=107520 GRBM_GUI_ACTIVE=277931
+   [stream-tool] dispatch_id=1 kernel=stream_init pass=2 SQ_WAVES=1024 SQ_INSTS_VALU=107520 SQ_INSTS_SMEM=5120
+   ...
+   [stream-tool] 13 kernel launches, 13 of them ran 3 passes, 39 counter records
+   [stream] array size 1048576, 2 time steps, 13 kernel launches
+   [stream] a[0] = 3.686400000e-01 (expected 3.686400000e-01)
+   [stream] dot  = 2.968681395e+04 (expected 2.968681395e+04)
+   [stream] PASS: the results are those of one run of each kernel
 
 **The JSON file of rocprofv3.** ``stream-out/out_results.json`` from the command under
 `rocpd output`_ has one counter record for each kernel launch and pass, in
