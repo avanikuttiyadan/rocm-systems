@@ -1647,7 +1647,9 @@ bool GpuAgent::DmaEngineIsFree(uint32_t engine_offset) {
   lazy_ptr<core::Blit>& blit = blits_[engine_offset];
   if (blit.empty()) return true;
 
-  return blit->isSDMA() && blit->Idle();
+  // A blit kernel runs on a shared AQL queue and is never held exclusively, so it
+  // always accepts work. Only an SDMA engine can be busy.
+  return !blit->isSDMA() || blit->Idle();
 }
 
 hsa_status_t GpuAgent::DmaCopyStatus(core::Agent& dst_agent, core::Agent& src_agent,
