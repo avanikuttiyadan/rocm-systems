@@ -2350,3 +2350,6 @@ graph:
   Unit_hipGraphExecChildGraphNodeSetParams_NestedCaptureGraphs:
     <<: *level_default
     tags: [node, child, capture]
+  Unit_hipGraphExecChildGraphNodeSetParams_PerThreadCaptureGraphOutlivesThread:
+    <<: *level_default
+    tags: [node, child, capture]

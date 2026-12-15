@@ -48,6 +48,7 @@
      hipGraphExecUpdate independently
  **/
 
+#include <thread>
 #include <vector>
 
 #include <hip_test_common.hh>
@@ -1468,4 +1469,60 @@ HIP_TEST_CASE(Unit_hipGraphExecChildGraphNodeSetParams_NestedCaptureGraphs) {
   }
   HIP_CHECK(hipStreamDestroy(stream_b));
 }
+
+/**
+ * Test Description
+ * ------------------------
+ *    - A thread captures into a graph on its per-thread stream, moves that graph into a parent
+ * graph the main thread owns, and exits without ending the capture. Tearing down the
+ * per-thread stream at thread exit ends the capture but leaves the graph to the child graph
+ * node that owns it, so the parent keeps the captured work and still runs it.
+ * Test source
+ * ------------------------
+ *    - unit/graph/hipGraphExecChildGraphNodeSetParams.cc
+ * Test requirements
+ * ------------------------
+ *    - HIP_VERSION >= 7.2
+ */
+// CUDA frees the graph along with the per-thread stream and then crashes using the parent.
+#if HT_AMD
+HIP_TEST_CASE(Unit_hipGraphExecChildGraphNodeSetParams_PerThreadCaptureGraphOutlivesThread) {
+  int* counter = nullptr;
+  HIP_CHECK(hipMalloc(&counter, sizeof(int)));
+  hipGraph_t parent;
+  HIP_CHECK(hipGraphCreate(&parent, 0));
+  hipGraphNode_t child_node = nullptr;
+
+  std::thread worker([parent, counter, &child_node] {
+    hipGraph_t graph;
+    HIP_CHECK_THREAD(hipGraphCreate(&graph, 0));
+    HIP_CHECK_THREAD(hipStreamBeginCaptureToGraph(hipStreamPerThread, graph, nullptr, nullptr,
+                                                  0, hipStreamCaptureModeRelaxed));
+    IncrementCounterKernel<<<1, 1, 0, hipStreamPerThread>>>(counter);
+    HIP_CHECK_THREAD(hipGetLastError());
+    hipGraphNodeParams move_params{};
+    move_params.type = hipGraphNodeTypeGraph;
+    move_params.graph.graph = graph;
+    move_params.graph.ownership = hipGraphChildGraphOwnershipMove;
+    HIP_CHECK_THREAD(hipGraphAddNode(&child_node, parent, nullptr, 0, &move_params));
+    // The thread exits with the capture still in progress.
+  });
+  worker.join();
+  HIP_CHECK_THREAD_FINALIZE();
+
+  // The parent still owns the graph and the kernel captured into it.
+  hipGraph_t embedded = nullptr;
+  HIP_CHECK(hipGraphChildGraphNodeGetGraph(child_node, &embedded));
+  size_t num_nodes = 0;
+  HIP_CHECK(hipGraphGetNodes(embedded, nullptr, &num_nodes));
+  REQUIRE(num_nodes == 1);
+  hipStream_t stream;
+  HIP_CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+  REQUIRE(LaunchAndCountRuns(parent, stream, counter) == 1);
+
+  HIP_CHECK(hipGraphDestroy(parent));
+  HIP_CHECK(hipStreamDestroy(stream));
+  HIP_CHECK(hipFree(counter));
+}
+#endif  // HT_AMD
 #endif  // HT_AMD || (HT_NVIDIA && CUDA_VERSION >= 12090)
