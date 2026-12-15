@@ -4,6 +4,10 @@ Full documentation for HIP is available at [rocm.docs.amd.com](https://rocm.docs
 
 ## HIP 7.19.0 for ROCm 10.4.0
 
+### Added
+
+* Added `DEBUG_HIP_GRAPH_SEPARATE_BRANCH=1` to opt into an alternative queue selection policy for single-branch HIP graphs on gfx1201 with four normal pooled queues. The default policy is unchanged.
+
 ### Resolved issues
 
 * Fixed an issue where calling `hiprtcCompileProgram` more than once on the same `hiprtcProgram` failed with `HIPRTC_ERROR_COMPILATION` due to duplicate symbol linker errors. Repeated compilation of the same program is now supported as expected.
